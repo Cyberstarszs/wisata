@@ -221,6 +221,21 @@ pada plugin/SDK printer yang didukung perangkat.
 
 ## Verifikasi dan kesiapan perangkat
 
+### Deploy API dan web ke VPS
+
+Checkout produksi berada di `/opt/wisata/repo`. Setelah commit tersedia di
+branch `main`, jalankan sebagai `root`:
+
+```bash
+/opt/wisata/repo/deploy/update-vps.sh
+```
+
+Skrip menarik commit terbaru, memeriksa dan membangun API, lalu mengganti
+binary dan aset web. File konfigurasi rahasia dan database tidak disentuh.
+Versi binary dan `build/web` sebelumnya disimpan sebagai cadangan. Jika health
+check API lokal gagal, skrip memulihkan keduanya. Pastikan Dart SDK sudah
+terpasang sebelum menjalankan.
+
 ```powershell
 flutter analyze
 flutter test
