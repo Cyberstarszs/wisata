@@ -1,0 +1,10 @@
+name: wisata_server
+description: API server untuk aplikasi Tiket Wisata.
+publish_to: none
+
+environment:
+  sdk: ^3.9.2
+
+dependencies:
+  cryptography: ^2.9.0
+  mysql1: ^0.23.0

@@ -1,0 +1,2573 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'mysql_persistence.dart';
+
+typedef Json = Map<String, dynamic>;
+
+class ApiError implements Exception {
+  const ApiError(this.status, this.code, this.message);
+  final int status;
+  final String code;
+  final String message;
+}
+
+final _random = Random.secure();
+
+String newToken() => base64Url
+    .encode(List.generate(32, (_) => _random.nextInt(256)))
+    .replaceAll('=', '');
+
+class TicketStore {
+  TicketStore._mysql(
+    Directory dataDirectory, {
+    this.staticQris,
+    required MySqlPersistence persistence,
+  }) : _dataDirectory = dataDirectory,
+       _persistence = persistence {
+    _openLock('${dataDirectory.path}/mysql-server');
+    _revision = 1;
+  }
+
+  static Future<TicketStore> openMySql(
+    Directory dataDirectory, {
+    String? staticQris,
+    required MySqlPersistence persistence,
+  }) async {
+    TicketStore? opened;
+    try {
+      final store = TicketStore._mysql(
+        dataDirectory,
+        staticQris: staticQris,
+        persistence: persistence,
+      );
+      opened = store;
+      final storedState = await persistence.loadState();
+      final state = storedState ?? <String, dynamic>{};
+      store._loadState(state);
+      if (storedState == null) {
+        store._queueFullState();
+        await store.flush();
+      } else {
+        store._persistedRevision = store._revision;
+      }
+      return store;
+    } catch (_) {
+      if (opened == null) {
+        await persistence.close();
+      } else {
+        await opened.close();
+      }
+      rethrow;
+    }
+  }
+
+  void _openLock(String path) {
+    Directory(path).parent.createSync(recursive: true);
+    _lock = File('$path.lock').openSync(mode: FileMode.append);
+    // One LAN server owns the store. Mutations run synchronously within that
+    // process, so concurrent confirmation requests cannot admit twice.
+    _lock.lockSync(FileLock.exclusive);
+  }
+
+  void _loadState(Json state, {bool normalizeTickets = true}) {
+    final tickets = ((state['tickets'] as List?) ?? []).cast<Json>();
+    _tickets = normalizeTickets
+        ? tickets.map(_normalizeTicket).toList()
+        : tickets.toList();
+    _camera = ((state['camera'] as List?) ?? []).cast<Json>();
+    _cameraAlerts = ((state['cameraAlerts'] as List?) ?? []).cast<Json>();
+    _settings = {..._settings, ...((state['settings'] as Json?) ?? {})};
+    _users = ((state['users'] as List?) ?? []).cast<Json>();
+    _audit = ((state['audit'] as List?) ?? []).cast<Json>();
+    _scans = ((state['scans'] as List?) ?? []).cast<Json>();
+    _corrections = ((state['corrections'] as List?) ?? []).cast<Json>();
+    _tariffHistory = ((state['tariffHistory'] as List?) ?? []).cast<Json>();
+    _shifts = ((state['shifts'] as List?) ?? []).cast<Json>();
+    _shiftPin = state['shiftPin'] as Json?;
+  }
+
+  final String? staticQris;
+  final MySqlPersistence? _persistence;
+  final Map<String, MySqlRecordChange> _pendingChanges = {};
+  int _revision = 0;
+  int _persistedRevision = 0;
+
+  static String _crc16(String value) {
+    var crc = 0xFFFF;
+    for (final byte in utf8.encode(value)) {
+      crc ^= byte << 8;
+      for (var bit = 0; bit < 8; bit++) {
+        crc = (crc & 0x8000) != 0 ? ((crc << 1) ^ 0x1021) : (crc << 1);
+        crc &= 0xFFFF;
+      }
+    }
+    return crc.toRadixString(16).toUpperCase().padLeft(4, '0');
+  }
+
+  static String _dynamicQris(String payload, int amount) {
+    final clean = payload.trim();
+    if (!clean.startsWith('000201') || amount < 1) {
+      throw const ApiError(
+        503,
+        'qris_unconfigured',
+        'Payload QRIS statis belum valid.',
+      );
+    }
+    final tags = <(String, String)>[];
+    var offset = 0;
+    while (offset < clean.length) {
+      if (offset + 4 > clean.length) {
+        throw const ApiError(
+          503,
+          'qris_unconfigured',
+          'Payload QRIS statis tidak lengkap.',
+        );
+      }
+      final tag = clean.substring(offset, offset + 2);
+      final length = int.tryParse(clean.substring(offset + 2, offset + 4));
+      if (length == null || offset + 4 + length > clean.length) {
+        throw const ApiError(
+          503,
+          'qris_unconfigured',
+          'Payload QRIS statis tidak valid.',
+        );
+      }
+      final value = clean.substring(offset + 4, offset + 4 + length);
+      if (tag != '63') tags.add((tag, value));
+      offset += 4 + length;
+    }
+    var has01 = false;
+    var has54 = false;
+    final updated = <(String, String)>[];
+    for (final (tag, value) in tags) {
+      if (tag == '01') {
+        updated.add(('01', '12'));
+        has01 = true;
+      } else if (tag == '54') {
+        updated.add(('54', '$amount'));
+        has54 = true;
+      } else if (!has54 && int.tryParse(tag) != null && int.parse(tag) >= 55) {
+        updated.add(('54', '$amount'));
+        has54 = true;
+        updated.add((tag, value));
+      } else {
+        updated.add((tag, value));
+      }
+    }
+    if (!has01) updated.insert(1, ('01', '12'));
+    if (!has54) updated.add(('54', '$amount'));
+    final raw =
+        '${updated.map((entry) => '${entry.$1}${entry.$2.length.toString().padLeft(2, '0')}${entry.$2}').join()}6304';
+    return '$raw${_crc16(raw)}';
+  }
+
+  static Json _normalizeTicket(Json row) {
+    final copy = Map<String, dynamic>.of(row);
+    copy['paymentStatus'] ??= copy['paidAt'] != null ? 'paid' : 'pending';
+    copy['paymentHistory'] ??= [
+      {
+        'at': copy['createdAt'],
+        'by': copy['cashier'],
+        'action': copy['paidAt'] == null || copy['verifiedBy'] != null
+            ? 'pending'
+            : 'paid',
+        'note': copy['paidAt'] == null
+            ? 'Menunggu verifikasi Owner'
+            : copy['verifiedBy'] != null
+            ? 'Menunggu verifikasi Owner melalui kanal resmi'
+            : 'Pembayaran tunai diterima di loket',
+      },
+      if (copy['paidAt'] != null && copy['verifiedBy'] != null)
+        {
+          'at': copy['paidAt'],
+          'by': copy['verifiedBy'],
+          'action': 'paid',
+          'note': copy['verificationEvidence'] ?? 'Pembayaran terverifikasi',
+        },
+    ];
+    return copy;
+  }
+
+  static String _payStatus(Json row) =>
+      row['paymentStatus'] as String? ??
+      (row['paidAt'] != null ? 'paid' : 'pending');
+
+  static bool _qrisPendingActive(Json row, DateTime now) {
+    if (_payStatus(row) != 'pending') return _payStatus(row) == 'paid';
+    final expiresAt = DateTime.tryParse(row['qrisExpiresAt'] as String? ?? '');
+    return expiresAt == null || now.isBefore(expiresAt);
+  }
+
+  static bool _qrisAmountReserved(Json row, DateTime now) {
+    if (row['method'] != 'qris' || row['qrisAmount'] is! int) return false;
+    final status = _payStatus(row);
+    if (!['pending', 'paid', 'failed', 'cancelled'].contains(status)) {
+      return false;
+    }
+    final createdAt = DateTime.tryParse(row['createdAt'] as String? ?? '');
+    return createdAt == null ||
+        now.difference(createdAt) < const Duration(hours: 12);
+  }
+
+  static String _rupiah(int value) {
+    final digits = '$value';
+    final result = StringBuffer('Rp');
+    for (var i = 0; i < digits.length; i++) {
+      if (i > 0 && (digits.length - i) % 3 == 0) result.write('.');
+      result.write(digits[i]);
+    }
+    return result.toString();
+  }
+
+  static const unitPrice = 10000;
+  final Directory _dataDirectory;
+  late final RandomAccessFile _lock;
+  List<Json> _tickets = [];
+  List<Json> _camera = [];
+  List<Json> _cameraAlerts = [];
+  Json _settings = {
+    'name': 'Tiket Wisata',
+    'address': '',
+    'admissionRate': unitPrice,
+    'revision': 0,
+    'parkingRates': <Json>[],
+    'methods': ['tunai', 'qris', 'transfer'],
+    'cashVarianceTolerance': 5000,
+    'qrisAutoEnabled': false,
+    'transferAccounts': <Json>[],
+    'stations': [
+      {'name': 'Loket Utama', 'kind': 'loket', 'active': true},
+      {'name': 'Pintu Utama', 'kind': 'validasi', 'active': true},
+    ],
+  };
+  List<Json> _users = [];
+  List<Json> _audit = [];
+  List<Json> _scans = [];
+  List<Json> _corrections = [];
+  List<Json> _tariffHistory = [];
+  List<Json> _shifts = [];
+  Json? _shiftPin;
+
+  static String _now() => DateTime.now().toUtc().toIso8601String();
+
+  void _commit(
+    List<Json> next, {
+    List<Json>? camera,
+    List<Json>? cameraAlerts,
+    Json? settings,
+    List<Json>? users,
+    List<Json>? audit,
+    List<Json>? scans,
+    List<Json>? corrections,
+    List<Json>? tariffHistory,
+    List<Json>? shifts,
+    Json? shiftPin,
+  }) {
+    _revision++;
+    if (_persistence != null) {
+      _captureListChanges('tickets', _tickets, next);
+      if (camera != null) _captureListChanges('camera', _camera, camera);
+      if (cameraAlerts != null) {
+        _captureListChanges('cameraAlerts', _cameraAlerts, cameraAlerts);
+      }
+      if (settings != null) {
+        _captureChange(MySqlRecordChange('settings', 'main', 0, settings));
+      }
+      if (users != null) _captureListChanges('users', _users, users);
+      if (audit != null) _captureListChanges('audit', _audit, audit);
+      if (scans != null) _captureListChanges('scans', _scans, scans);
+      if (corrections != null) {
+        _captureListChanges('corrections', _corrections, corrections);
+      }
+      if (tariffHistory != null) {
+        _captureListChanges('tariffHistory', _tariffHistory, tariffHistory);
+      }
+      if (shifts != null) _captureListChanges('shifts', _shifts, shifts);
+      if (shiftPin != null) {
+        _captureChange(MySqlRecordChange('shiftPin', 'main', 0, shiftPin));
+      }
+    }
+    _tickets = next;
+    if (camera != null) _camera = camera;
+    if (cameraAlerts != null) _cameraAlerts = cameraAlerts;
+    if (settings != null) _settings = settings;
+    if (users != null) _users = users;
+    if (audit != null) _audit = audit;
+    if (scans != null) _scans = scans;
+    if (corrections != null) _corrections = corrections;
+    if (tariffHistory != null) _tariffHistory = tariffHistory;
+    if (shifts != null) _shifts = shifts;
+    if (shiftPin != null) _shiftPin = shiftPin;
+  }
+
+  Future<void> flush() async {
+    final persistence = _persistence;
+    if (persistence == null || _revision == _persistedRevision) return;
+    final version = _revision;
+    final changes = _pendingChanges.values.toList();
+    _pendingChanges.clear();
+    try {
+      await persistence.saveChanges(changes);
+    } catch (_) {
+      for (final change in changes) {
+        _pendingChanges.putIfAbsent(change.compoundKey, () => change);
+      }
+      rethrow;
+    }
+    _persistedRevision = version;
+  }
+
+  void _queueFullState() {
+    _captureListChanges('tickets', const [], _tickets);
+    _captureListChanges('camera', const [], _camera);
+    _captureListChanges('cameraAlerts', const [], _cameraAlerts);
+    _captureChange(MySqlRecordChange('settings', 'main', 0, _settings));
+    _captureListChanges('users', const [], _users);
+    _captureListChanges('audit', const [], _audit);
+    _captureListChanges('scans', const [], _scans);
+    _captureListChanges('corrections', const [], _corrections);
+    _captureListChanges('tariffHistory', const [], _tariffHistory);
+    _captureListChanges('shifts', const [], _shifts);
+    if (_shiftPin != null) {
+      _captureChange(MySqlRecordChange('shiftPin', 'main', 0, _shiftPin));
+    }
+  }
+
+  void _captureChange(MySqlRecordChange change) =>
+      _pendingChanges[change.compoundKey] = change;
+
+  void _captureListChanges(String type, List<Json> previous, List<Json> next) {
+    if (identical(previous, next)) return;
+    final sharedPrefix = min(previous.length, next.length);
+    var index = 0;
+    while (index < sharedPrefix && identical(previous[index], next[index])) {
+      index++;
+    }
+    if (index == previous.length && next.length >= previous.length) {
+      for (; index < next.length; index++) {
+        final row = next[index];
+        _captureChange(
+          MySqlRecordChange(type, mysqlRecordKey(type, row, index), index, row),
+        );
+      }
+      return;
+    }
+    for (index = 0; index < previous.length; index++) {
+      if (index < next.length && identical(previous[index], next[index])) {
+        continue;
+      }
+      final oldRow = previous[index];
+      final oldKey = mysqlRecordKey(type, oldRow, index);
+      if (index >= next.length ||
+          mysqlRecordKey(type, next[index], index) != oldKey) {
+        _captureChange(MySqlRecordChange(type, oldKey, index, null));
+      }
+    }
+    for (index = 0; index < next.length; index++) {
+      if (index < previous.length && identical(previous[index], next[index])) {
+        continue;
+      }
+      final row = next[index];
+      _captureChange(
+        MySqlRecordChange(type, mysqlRecordKey(type, row, index), index, row),
+      );
+    }
+  }
+
+  List<Json> _log(String user, String action, String reference) => [
+    ..._audit,
+    {'at': _now(), 'user': user, 'action': action, 'reference': reference},
+  ];
+
+  Json settings() => Map.of(_settings);
+
+  bool get shiftPinConfigured => _shiftPin != null;
+  Json? get shiftPinDigest => _shiftPin == null ? null : Map.of(_shiftPin!);
+
+  Json setShiftPin(Json digest, String owner) {
+    _commit(
+      _tickets,
+      shiftPin: digest,
+      audit: _log(owner, 'PIN shift diperbarui', 'Otorisasi tutup shift'),
+    );
+    return {'configured': true};
+  }
+
+  Json? currentShift(String station) => _shifts
+      .where((row) => row['station'] == station && row['status'] == 'open')
+      .firstOrNull;
+
+  Json? cashierShiftSummary(Json? shift) => shift == null
+      ? null
+      : {
+          'id': shift['id'],
+          'station': shift['station'],
+          'cashier': shift['cashier'],
+          'status': shift['status'],
+          'openedAt': shift['openedAt'],
+        };
+
+  List<Json> shiftAlerts() => _shifts
+      .where(
+        (row) =>
+            row['openingVariance'] != null && row['openingVariance'] != 0 ||
+            row['closingVariance'] is int &&
+                (row['closingVariance'] as int).abs() >
+                    (row['closingTolerance'] as int? ?? 0) ||
+            (row['closeFailedAttempts'] as int? ?? 0) >= 5,
+      )
+      .toList()
+      .reversed
+      .take(100)
+      .toList();
+
+  Json openShift(Json input, String cashier, String station) {
+    final requestId = input['requestId'];
+    final openingCash = input['openingCash'];
+    if (requestId is! String ||
+        !RegExp(r'^[A-Za-z0-9_-]{16,80}$').hasMatch(requestId) ||
+        openingCash is! int ||
+        openingCash < 0 ||
+        openingCash > 99999999999) {
+      throw const ApiError(422, 'invalid_shift', 'Periksa nominal kas awal.');
+    }
+    final repeated = _shifts
+        .where((row) => row['openRequestId'] == requestId)
+        .firstOrNull;
+    if (repeated != null) return repeated;
+    final active = _shifts.where((row) => row['status'] == 'open').firstOrNull;
+    if (active != null) {
+      throw ApiError(
+        409,
+        'shift_already_open',
+        'Shift ${active['cashier']} di ${active['station']} masih aktif. Tutup shift itu sebelum membuka shift baru.',
+      );
+    }
+    final previous = _shifts
+        .where((row) => row['station'] == station && row['status'] == 'closed')
+        .toList();
+    previous.sort(
+      (a, b) => (b['closedAt'] as String).compareTo(a['closedAt'] as String),
+    );
+    final expected = previous.isEmpty
+        ? null
+        : previous.first['closingCash'] as int;
+    final variance = expected == null ? 0 : openingCash - expected;
+    final row = <String, dynamic>{
+      'id': 'SHIFT-${(_shifts.length + 1).toString().padLeft(6, '0')}',
+      'station': station,
+      'cashier': cashier,
+      'status': 'open',
+      'openRequestId': requestId,
+      'openedAt': _now(),
+      'openingCash': openingCash,
+      'expectedOpeningCash': expected,
+      'openingVariance': expected == null ? null : variance,
+    };
+    _commit(
+      _tickets,
+      shifts: [..._shifts, row],
+      audit: _log(
+        cashier,
+        'Shift dibuka',
+        '$station · ${_rupiah(openingCash)}${variance == 0 ? '' : ' · Selisih ${_rupiah(variance)}'}',
+      ),
+    );
+    return row;
+  }
+
+  int expectedShiftCash(String cashier, String station) {
+    final shift = currentShift(station);
+    if (shift == null || shift['cashier'] != cashier) {
+      throw const ApiError(
+        409,
+        'shift_required',
+        'Buka shift sebelum melanjutkan.',
+      );
+    }
+    return (shift['openingCash'] as int) +
+        _tickets
+            .where(
+              (ticket) =>
+                  ticket['shiftId'] == shift['id'] &&
+                  ticket['method'] == 'tunai' &&
+                  _payStatus(ticket) == 'paid',
+            )
+            .fold<int>(0, (sum, ticket) => sum + (ticket['total'] as int));
+  }
+
+  Json closeShift(
+    Json input,
+    String cashier,
+    String station, {
+    required bool ownerPinValid,
+  }) {
+    final requestId = input['requestId'];
+    final closingCash = input['closingCash'];
+    if (requestId is! String ||
+        !RegExp(r'^[A-Za-z0-9_-]{16,80}$').hasMatch(requestId) ||
+        closingCash is! int ||
+        closingCash < 0 ||
+        closingCash > 99999999999) {
+      throw const ApiError(422, 'invalid_shift', 'Periksa nominal kas akhir.');
+    }
+    final repeated = _shifts
+        .where((row) => row['closeRequestId'] == requestId)
+        .firstOrNull;
+    if (repeated != null) return repeated;
+    final shift = currentShift(station);
+    if (shift == null || shift['cashier'] != cashier) {
+      throw const ApiError(
+        409,
+        'shift_required',
+        'Shift aktif tidak ditemukan.',
+      );
+    }
+    final expected = expectedShiftCash(cashier, station);
+    final variance = closingCash - expected;
+    final tolerance = _settings['cashVarianceTolerance'] as int? ?? 5000;
+    final previousAttempts = shift['closeFailedAttempts'] as int? ?? 0;
+    var attemptCount = previousAttempts;
+    if (variance.abs() > tolerance &&
+        !(previousAttempts >= 5 && ownerPinValid)) {
+      final previousIds = (shift['closeFailedRequestIds'] as List? ?? [])
+          .cast<String>();
+      if (!previousIds.contains(requestId)) {
+        final attempts = previousAttempts + 1;
+        attemptCount = attempts;
+        final requestIds = [...previousIds, requestId];
+        if (requestIds.length > 100) {
+          requestIds.removeRange(0, requestIds.length - 100);
+        }
+        final newlyAlerted =
+            attempts >= 5 && shift['ownerAlertRaisedAt'] is! String;
+        final failed = <String, dynamic>{
+          ...shift,
+          'closeFailedAttempts': attempts,
+          'closeFailedRequestIds': requestIds,
+          'lastCloseAttemptAt': _now(),
+          'lastCloseAttemptedCash': closingCash,
+          'lastCloseExpectedCash': expected,
+          'lastCloseVariance': variance,
+          if (newlyAlerted) 'ownerAlertRaisedAt': _now(),
+        };
+        _commit(
+          _tickets,
+          shifts: [
+            for (final row in _shifts) row['id'] == shift['id'] ? failed : row,
+          ],
+          audit: [
+            ..._log(
+              cashier,
+              newlyAlerted
+                  ? 'Peringatan selisih shift ke Owner'
+                  : 'Tutup shift ditolak',
+              '$station · percobaan $attempts · selisih ${_rupiah(variance.abs())}',
+            ),
+          ],
+        );
+      }
+      throw ApiError(
+        403,
+        attemptCount >= 5
+            ? (shiftPinConfigured ? 'owner_pin_required' : 'owner_pin_not_set')
+            : 'cash_variance_exceeds_tolerance',
+        attemptCount >= 5
+            ? (shiftPinConfigured
+                  ? 'Batas percobaan tercapai. Masukkan PIN persetujuan Owner.'
+                  : 'Batas percobaan tercapai. Owner perlu mengatur PIN persetujuan.')
+            : 'Tutup shift ditolak. Hitung ulang kas; selisih melewati batas Owner.',
+      );
+    }
+    final closed = <String, dynamic>{
+      ...shift,
+      'status': 'closed',
+      'closedAt': _now(),
+      'closeRequestId': requestId,
+      'expectedClosingCash': expected,
+      'closingCash': closingCash,
+      'closingVariance': variance,
+      'closingTolerance': tolerance,
+      'pinApproved': variance.abs() > tolerance,
+      'pinApprovedAt': variance.abs() > tolerance ? _now() : null,
+      'approvedBy': variance.abs() > tolerance ? 'PIN Owner' : null,
+      'closeFailedRequestIds': shift['closeFailedRequestIds'] ?? <String>[],
+    };
+    final updated = [
+      for (final row in _shifts) row['id'] == shift['id'] ? closed : row,
+    ];
+    _commit(
+      _tickets,
+      shifts: updated,
+      audit: _log(
+        cashier,
+        'Shift ditutup',
+        '$station · ${_rupiah(closingCash)}${variance == 0 ? '' : ' · Selisih ${_rupiah(variance)}'}',
+      ),
+    );
+    return closed;
+  }
+
+  List<Json> shifts() => List.of(_shifts.reversed);
+  List<Json> audit() => _audit.reversed.take(250).toList();
+  List<Json> credentials() => List.of(_users);
+  void recordActivity(String actor, String action, String reference) =>
+      _commit(_tickets, audit: _log(actor, action, reference));
+
+  Future<String> backup(String actor) async {
+    final name = 'wisata-${_now().replaceAll(RegExp(r'[^0-9]'), '')}.sql';
+    recordActivity(actor, 'Cadangan data dibuat', name);
+    await flush();
+    final directory = Directory('${_dataDirectory.path}/backup')
+      ..createSync(recursive: true);
+    await _persistence!.backupTo('${directory.path}/$name');
+    return name;
+  }
+
+  List<Json> backups() {
+    final directory = Directory('${_dataDirectory.path}/backup');
+    if (!directory.existsSync()) return [];
+    final rows = <Json>[];
+    for (final entity in directory.listSync()) {
+      if (entity is! File) continue;
+      final name = entity.uri.pathSegments.last;
+      if (!RegExp(r'^wisata-[0-9]+\.sql$').hasMatch(name)) continue;
+      final stat = entity.statSync();
+      rows.add({
+        'name': name,
+        'bytes': stat.size,
+        'modifiedAt': stat.modified.toUtc().toIso8601String(),
+      });
+    }
+    rows.sort(
+      (a, b) =>
+          (b['modifiedAt'] as String).compareTo(a['modifiedAt'] as String),
+    );
+    return rows;
+  }
+
+  Json requestCorrection(String number, String actor, String reason) {
+    if (!_tickets.any((row) => row['number'] == number)) {
+      throw const ApiError(404, 'not_found', 'Transaksi tidak ditemukan.');
+    }
+    final record = <String, dynamic>{
+      'id': 'KOR-${(_corrections.length + 1).toString().padLeft(4, '0')}',
+      'number': number,
+      'requestedBy': actor,
+      'reason': reason.trim(),
+      'status': 'dicatat',
+      'at': _now(),
+    };
+    _commit(
+      _tickets,
+      corrections: [..._corrections, record],
+      audit: _log(actor, 'Permintaan koreksi · $number', reason.trim()),
+    );
+    return record;
+  }
+
+  List<Json> corrections() => _corrections.reversed.toList();
+
+  List<Json> tariffHistory() => _tariffHistory.reversed.toList();
+
+  Json recordPrint(
+    String number,
+    String cashier,
+    String result, {
+    String? requestKey,
+  }) {
+    if (!['sent', 'downloaded', 'cancelled', 'failed'].contains(result)) {
+      throw const ApiError(
+        422,
+        'invalid_print_result',
+        'Hasil cetak tidak dikenal.',
+      );
+    }
+    final ticket = _tickets
+        .where((t) => t['number'] == number && t['cashier'] == cashier)
+        .firstOrNull;
+    if (ticket == null) {
+      throw const ApiError(404, 'not_found', 'Transaksi tidak ditemukan.');
+    }
+    final printRequestIds = (ticket['printRequestIds'] as List? ?? const [])
+        .cast<String>();
+    if (requestKey != null && printRequestIds.contains(requestKey)) {
+      return _public(ticket, receipt: true);
+    }
+    if (_payStatus(ticket) != 'paid' || ticket['paidAt'] == null) {
+      throw const ApiError(
+        422,
+        'not_paid',
+        'Struk hanya dapat dicetak untuk transaksi lunas.',
+      );
+    }
+    final issued = result == 'sent' || result == 'downloaded';
+    final previous = ticket['printCount'] as int? ?? 0;
+    final updated = {
+      ...ticket,
+      'printCount': previous + (issued ? 1 : 0),
+      'lastPrintAt': _now(),
+      'lastPrintResult': result,
+      if (requestKey != null)
+        'printRequestIds': [...printRequestIds, requestKey],
+    };
+    final action = issued
+        ? (previous > 0 ? 'Cetak ulang struk' : 'Cetak struk')
+        : result == 'cancelled'
+        ? 'Cetak struk dibatalkan'
+        : 'Cetak struk gagal';
+    final channel = result == 'downloaded'
+        ? 'PDF diunduh'
+        : 'dikirim ke printer';
+    _commit([
+      for (final row in _tickets)
+        if (row == ticket) updated else row,
+    ], audit: _log(cashier, action, issued ? '$number · $channel' : number));
+    return _public(updated, receipt: true);
+  }
+
+  void saveUser(Json user, String actor) {
+    final existing = _users
+        .where((row) => row['user'] == user['user'])
+        .firstOrNull;
+    final stamp = _now();
+    final updated = {
+      ...?existing,
+      ...user,
+      'updatedAt': stamp,
+      'createdAt': existing?['createdAt'] ?? stamp,
+    };
+    _commit(
+      _tickets,
+      users: [..._users.where((row) => row['user'] != user['user']), updated],
+      audit: _log(actor, 'Perubahan akun', user['user'] as String),
+    );
+  }
+
+  Json saveSettings(Json body, String owner) {
+    if (body['revision'] != _settings['revision']) {
+      throw const ApiError(
+        409,
+        'settings_conflict',
+        'Pengaturan berubah. Muat ulang sebelum menyimpan.',
+      );
+    }
+    final rate = body['admissionRate'];
+    final name = body['name'];
+    final address = body['address'];
+    final parking = body['parkingRates'];
+    final methods = body['methods'];
+    final cashVarianceTolerance = body['cashVarianceTolerance'] ?? 5000;
+    final stations = body['stations'];
+    final qrisAutoEnabled = body['qrisAutoEnabled'] ?? false;
+    final transferAccounts = body['transferAccounts'] ?? <Json>[];
+    if (rate is! int ||
+        rate < 1 ||
+        rate > 1000000 ||
+        name is! String ||
+        name.trim().isEmpty ||
+        name.length > 80 ||
+        address is! String ||
+        address.length > 200 ||
+        parking is! List ||
+        parking.length > 50 ||
+        stations is! List ||
+        stations.length > 50 ||
+        methods is! List ||
+        methods.isEmpty ||
+        methods.toSet().length != methods.length ||
+        methods.any((m) => !['tunai', 'qris', 'transfer'].contains(m)) ||
+        cashVarianceTolerance is! int ||
+        cashVarianceTolerance < 0 ||
+        cashVarianceTolerance > 1000000000 ||
+        qrisAutoEnabled is! bool ||
+        transferAccounts is! List ||
+        transferAccounts.length > 10) {
+      throw const ApiError(
+        422,
+        'invalid_settings',
+        'Periksa nama lokasi, tarif, metode pembayaran, dan toleransi kas.',
+      );
+    }
+    final categories = <String>{};
+    final cleanParking = <Json>[];
+    for (final item in parking) {
+      if (item is! Json ||
+          item['name'] is! String ||
+          (item['name'] as String).trim().isEmpty ||
+          (item['name'] as String).length > 45 ||
+          !categories.add((item['name'] as String).trim().toLowerCase()) ||
+          item['price'] is! int ||
+          (item['price'] as int) < 0 ||
+          (item['price'] as int) > 1000000 ||
+          item['active'] is! bool) {
+        throw const ApiError(
+          422,
+          'invalid_parking',
+          'Nama kategori parkir harus unik dan tarifnya valid.',
+        );
+      }
+      cleanParking.add({
+        'name': (item['name'] as String).trim(),
+        'price': item['price'] as int,
+        'active': item['active'] as bool,
+      });
+    }
+    final stationNames = <String>{};
+    final cleanStations = <Json>[];
+    for (final station in stations) {
+      if (station is! Json ||
+          station['name'] is! String ||
+          (station['name'] as String).trim().isEmpty ||
+          (station['name'] as String).length > 60 ||
+          !stationNames.add((station['name'] as String).trim().toLowerCase()) ||
+          !['loket', 'validasi'].contains(station['kind']) ||
+          station['active'] is! bool) {
+        throw const ApiError(
+          422,
+          'invalid_station',
+          'Periksa identitas dan jenis stasiun.',
+        );
+      }
+      cleanStations.add({
+        'name': (station['name'] as String).trim(),
+        'kind': station['kind'] as String,
+        'active': station['active'] as bool,
+      });
+    }
+    if (!(cleanStations.any(
+          (s) => s['kind'] == 'loket' && s['active'] == true,
+        ) &&
+        cleanStations.any(
+          (s) => s['kind'] == 'validasi' && s['active'] == true,
+        ))) {
+      throw const ApiError(
+        422,
+        'active_station_required',
+        'Pertahankan setidaknya satu loket dan satu pintu masuk aktif.',
+      );
+    }
+    final cleanMethods = [
+      for (final key in ['tunai', 'qris', 'transfer'])
+        if (methods.contains(key)) key,
+    ];
+    final accountIds = <String>{};
+    final cleanTransferAccounts = <Json>[];
+    for (final account in transferAccounts) {
+      if (account is! Json ||
+          account['id'] is! String ||
+          (account['id'] as String).isEmpty ||
+          !accountIds.add(account['id'] as String) ||
+          account['bank'] is! String ||
+          (account['bank'] as String).trim().isEmpty ||
+          (account['bank'] as String).length > 40 ||
+          account['number'] is! String ||
+          (account['number'] as String).trim().isEmpty ||
+          (account['number'] as String).length > 40 ||
+          account['name'] is! String ||
+          (account['name'] as String).trim().isEmpty ||
+          (account['name'] as String).length > 80 ||
+          account['active'] is! bool) {
+        throw const ApiError(
+          422,
+          'invalid_transfer_account',
+          'Periksa rekening transfer yang disimpan.',
+        );
+      }
+      cleanTransferAccounts.add({
+        'id': account['id'],
+        'bank': (account['bank'] as String).trim(),
+        'number': (account['number'] as String).trim(),
+        'name': (account['name'] as String).trim(),
+        'active': account['active'],
+      });
+    }
+    final oldParking = {
+      for (final item in (_settings['parkingRates'] as List).cast<Json>())
+        item['name'] as String: item,
+    };
+    final newParking = {
+      for (final item in cleanParking) item['name'] as String: item,
+    };
+    final oldStations = {
+      for (final item in (_settings['stations'] as List).cast<Json>())
+        item['name'] as String: item,
+    };
+    final newStations = {
+      for (final item in cleanStations) item['name'] as String: item,
+    };
+    for (final oldName in oldParking.keys) {
+      if (!newParking.containsKey(oldName) &&
+          _tickets.any((t) => t['category'] == oldName)) {
+        throw ApiError(
+          422,
+          'category_in_use',
+          'Kategori $oldName masih dipakai transaksi. Nonaktifkan kategori tersebut, jangan dihapus.',
+        );
+      }
+    }
+    for (final oldName in oldStations.keys) {
+      if (!newStations.containsKey(oldName) &&
+          (_tickets.any((t) => t['station'] == oldName) ||
+              _users.any((u) => u['station'] == oldName))) {
+        throw ApiError(
+          422,
+          'station_in_use',
+          'Stasiun $oldName masih dipakai transaksi atau akun. Nonaktifkan stasiun tersebut, jangan dihapus.',
+        );
+      }
+    }
+    final next = {
+      'name': name.trim(),
+      'address': address.trim(),
+      'admissionRate': rate,
+      'parkingRates': cleanParking,
+      'methods': cleanMethods,
+      'cashVarianceTolerance': cashVarianceTolerance,
+      'qrisAutoEnabled': qrisAutoEnabled,
+      'transferAccounts': cleanTransferAccounts,
+      'stations': cleanStations,
+      'revision': (_settings['revision'] as int) + 1,
+    };
+    final entries = <(String, String)>[];
+    final tariffs = <Json>[];
+    final at = _now();
+    void log(String action, String reference) =>
+        entries.add((action, reference));
+    void tariff(String kind, String name, int? before, int? after) =>
+        tariffs.add({
+          'at': at,
+          'by': owner,
+          'kind': kind,
+          'name': name,
+          'before': before == null ? null : _rupiah(before),
+          'after': after == null ? null : _rupiah(after),
+        });
+    if (_settings['name'] != next['name']) {
+      log('Nama lokasi diubah', '${_settings['name']} → ${next['name']}');
+    }
+    if (_settings['address'] != next['address']) {
+      final text = next['address'] as String;
+      log('Alamat lokasi diubah', text.isEmpty ? '(dikosongkan)' : text);
+    }
+    final oldRate = _settings['admissionRate'] as int;
+    if (oldRate != rate) {
+      log('Tarif tiket masuk diubah', '${_rupiah(oldRate)} → ${_rupiah(rate)}');
+      tariff('admission', 'Tiket masuk', oldRate, rate);
+    }
+    for (final entry in newParking.entries) {
+      final old = oldParking[entry.key];
+      final item = entry.value;
+      final price = item['price'] as int;
+      final active = item['active'] as bool;
+      if (old == null) {
+        log('Kategori parkir ditambah', '${entry.key} · ${_rupiah(price)}');
+        tariff('parking', entry.key, null, price);
+        continue;
+      }
+      final oldPrice = old['price'] as int;
+      if (oldPrice != price) {
+        log(
+          'Tarif parkir diubah',
+          '${entry.key}: ${_rupiah(oldPrice)} → ${_rupiah(price)}',
+        );
+        tariff('parking', entry.key, oldPrice, price);
+      }
+      if (old['active'] != active) {
+        log(
+          'Status kategori parkir diubah',
+          '${entry.key}: ${old['active'] == true ? 'Aktif' : 'Nonaktif'} → ${active ? 'Aktif' : 'Nonaktif'}',
+        );
+      }
+    }
+    for (final oldName in oldParking.keys) {
+      if (!newParking.containsKey(oldName)) {
+        log('Kategori parkir dihapus', oldName);
+      }
+    }
+    for (final entry in newStations.entries) {
+      final old = oldStations[entry.key];
+      final item = entry.value;
+      final kindLabel = item['kind'] == 'loket' ? 'Loket' : 'Pintu masuk';
+      final active = item['active'] as bool;
+      if (old == null) {
+        log('Stasiun ditambah', '${entry.key} · $kindLabel');
+        continue;
+      }
+      if (old['kind'] != item['kind']) {
+        log(
+          'Jenis stasiun diubah',
+          '${entry.key}: ${old['kind'] == 'loket' ? 'Loket' : 'Pintu masuk'} → $kindLabel',
+        );
+      }
+      if (old['active'] != active) {
+        log(
+          'Status stasiun diubah',
+          '${entry.key}: ${old['active'] == true ? 'Aktif' : 'Nonaktif'} → ${active ? 'Aktif' : 'Nonaktif'}',
+        );
+      }
+    }
+    for (final oldName in oldStations.keys) {
+      if (!newStations.containsKey(oldName)) {
+        log('Stasiun dihapus', oldName);
+      }
+    }
+    final oldMethods = (_settings['methods'] as List).cast<String>();
+    if (oldMethods.length != cleanMethods.length ||
+        !oldMethods.every(cleanMethods.contains)) {
+      const labels = {'tunai': 'Tunai', 'qris': 'QRIS', 'transfer': 'Transfer'};
+      log(
+        'Metode pembayaran diubah',
+        'Aktif: ${cleanMethods.map((key) => labels[key]).join(', ')}',
+      );
+    }
+    if (_settings['qrisAutoEnabled'] != qrisAutoEnabled) {
+      log(
+        'Mode QRIS diubah',
+        qrisAutoEnabled
+            ? 'Validasi QRIS otomatis aktif'
+            : 'QRIS statis, validasi loket',
+      );
+    }
+    if ((_settings['cashVarianceTolerance'] as int? ?? 5000) !=
+        cashVarianceTolerance) {
+      log(
+        'Toleransi selisih kas diubah',
+        '${_rupiah(_settings['cashVarianceTolerance'] as int? ?? 5000)} → ${_rupiah(cashVarianceTolerance)}',
+      );
+    }
+    if (jsonEncode(_settings['transferAccounts'] ?? []) !=
+        jsonEncode(cleanTransferAccounts)) {
+      log(
+        'Rekening transfer diubah',
+        '${cleanTransferAccounts.length} rekening tersimpan',
+      );
+    }
+    final auditEntries = entries.isEmpty
+        ? <(String, String)>[
+            ('Pengaturan operasional disimpan', 'Tanpa perubahan nilai'),
+          ]
+        : entries;
+    _commit(
+      _tickets,
+      settings: next,
+      audit: [
+        ..._audit,
+        for (final (action, reference) in auditEntries)
+          {'at': at, 'user': owner, 'action': action, 'reference': reference},
+      ],
+      tariffHistory: [..._tariffHistory, ...tariffs],
+    );
+    return next;
+  }
+
+  Json _public(Json ticket, {bool receipt = false}) => {
+    for (final entry in ticket.entries)
+      if (!{
+        'requestId',
+        'validatedRequest',
+        'cartSignature',
+        'token',
+        'offlineToken',
+        'printRequestIds',
+        'paymentProofImage',
+      }.contains(entry.key))
+        entry.key: entry.value,
+    if (receipt && ticket['token'] != null) 'token': ticket['token'],
+    if (receipt) ...{
+      'siteName': ticket['siteName'] ?? _settings['name'],
+      'siteAddress': ticket['siteAddress'] ?? _settings['address'],
+    },
+  };
+
+  List<Json> list(String role, String user) => [
+    for (final ticket in _tickets.reversed)
+      if (role == 'owner' ||
+          (role == 'loket' && ticket['cashier'] == user) ||
+          (role == 'validasi' && ticket['validator'] == user))
+        _public(ticket),
+  ];
+
+  Json? saleStatus(String requestId, String cashier) {
+    for (final ticket in _tickets) {
+      if (ticket['requestId'] == requestId && ticket['cashier'] == cashier) {
+        return _public(ticket, receipt: true);
+      }
+    }
+    return null;
+  }
+
+  Json? saleCartStatus(String orderId, String cashier) {
+    if (orderId.isEmpty || orderId.length > 80) return null;
+    final group = _tickets
+        .where((row) => row['cartId'] == orderId && row['cashier'] == cashier)
+        .toList();
+    if (group.isEmpty) return null;
+    return {
+      'orderId': orderId,
+      'orderNo': group.first['orderNo'],
+      'method': group.first['method'],
+      'paymentStatus': group.every((row) => _payStatus(row) == 'paid')
+          ? 'paid'
+          : 'pending',
+      'tickets': [for (final row in group) _public(row, receipt: true)],
+    };
+  }
+
+  Json receipt(String number, String cashier) {
+    for (final ticket in _tickets) {
+      if (ticket['number'] == number && ticket['cashier'] == cashier) {
+        return _public(ticket, receipt: true);
+      }
+    }
+    throw const ApiError(404, 'not_found', 'Transaksi tidak ditemukan.');
+  }
+
+  Future<Json?> paymentProof(String number) async {
+    final ticket = _tickets.where((row) => row['number'] == number).firstOrNull;
+    if (ticket == null) return null;
+    final cartId = ticket['cartId'] as String?;
+    final group = cartId == null
+        ? [ticket]
+        : _tickets.where((row) => row['cartId'] == cartId).toList();
+    if (_persistence != null) {
+      for (final row in group) {
+        final proof = await _persistence.paymentProof(row['number'] as String);
+        if (proof != null) return proof;
+      }
+      return null;
+    }
+    final proof = group
+        .where((row) => row['paymentProofImage'] is String)
+        .firstOrNull;
+    if (proof == null) return null;
+    return {
+      'number': number,
+      'image': proof['paymentProofImage'],
+      'at': proof['paymentProofAt'],
+      'by': proof['paymentProofBy'],
+    };
+  }
+
+  Json create(Json input, String cashier, {String? station}) {
+    final requestId = input['requestId'];
+    final quantity = input['quantity'];
+    final method = input['method'];
+    final received = input['received'];
+    final reference = input['reference'];
+    final category = input['category'];
+    if (requestId is! String ||
+        !RegExp(r'^[A-Za-z0-9_-]{16,80}$').hasMatch(requestId) ||
+        quantity is! int ||
+        quantity < 1 ||
+        quantity > 100000 ||
+        !['tunai', 'qris', 'transfer'].contains(method)) {
+      throw const ApiError(
+        422,
+        'invalid_sale',
+        'Periksa jumlah orang dan metode bayar.',
+      );
+    }
+    final normalizedRef = reference is String ? reference.trim() : null;
+    final old = saleStatus(requestId, cashier);
+    if (old != null) {
+      if (old['quantity'] != quantity ||
+          old['method'] != method ||
+          old['received'] != received ||
+          old['reference'] != normalizedRef ||
+          old['category'] != category ||
+          (input['quote'] != null && old['unitPrice'] != input['quote'])) {
+        throw const ApiError(
+          409,
+          'request_conflict',
+          'Draf ini sudah disimpan dengan rincian yang berbeda.',
+        );
+      }
+      return old;
+    }
+    final shift = station == null ? null : currentShift(station);
+    if (shift == null || shift['cashier'] != cashier) {
+      throw const ApiError(
+        409,
+        'shift_required',
+        'Buka shift sebelum mencatat transaksi.',
+      );
+    }
+    if (!(_settings['methods'] as List).contains(method)) {
+      throw const ApiError(
+        422,
+        'method_inactive',
+        'Metode pembayaran tidak aktif.',
+      );
+    }
+    if (method == 'qris' &&
+        (staticQris == null || staticQris!.trim().isEmpty)) {
+      throw const ApiError(
+        503,
+        'qris_unconfigured',
+        'QRIS otomatis belum dikonfigurasi. Pilih Tunai atau Transfer.',
+      );
+    }
+    var price = _settings['admissionRate'] as int;
+    if (category != null) {
+      final row = (_settings['parkingRates'] as List)
+          .cast<Json>()
+          .where((r) => r['name'] == category && r['active'] == true)
+          .firstOrNull;
+      if (row == null) {
+        throw const ApiError(
+          422,
+          'invalid_parking',
+          'Kategori parkir belum tersedia.',
+        );
+      }
+      price = row['price'] as int;
+    }
+    if (input['quote'] != price) {
+      throw const ApiError(
+        422,
+        'rate_changed',
+        'Tarif berubah. Kembali ke loket untuk memuat tarif terbaru.',
+      );
+    }
+    final total = quantity * price;
+    if (method == 'tunai' &&
+        (received is! int || received < total || received > 99999999999)) {
+      throw const ApiError(
+        422,
+        'insufficient_cash',
+        'Nominal tunai tidak mencukupi atau tidak valid.',
+      );
+    }
+    if (method != 'tunai' &&
+        (reference is! String ||
+            reference.trim().isEmpty ||
+            reference.length > 100)) {
+      throw const ApiError(
+        422,
+        'reference_required',
+        'Isi referensi pembayaran.',
+      );
+    }
+    if (method != 'tunai') {
+      final key = normalizedRef!.toUpperCase();
+      final duplicate = _tickets.any((t) {
+        final status = _payStatus(t);
+        return t['method'] == method &&
+            status != 'failed' &&
+            status != 'cancelled' &&
+            (t['reference'] as String?)?.trim().toUpperCase() == key;
+      });
+      if (duplicate) {
+        throw const ApiError(
+          409,
+          'duplicate_reference',
+          'Referensi pembayaran ini sudah tercatat pada transaksi lain.',
+        );
+      }
+    }
+    final paid = method == 'tunai';
+    final now = _now();
+    final record = <String, dynamic>{
+      'requestId': requestId,
+      'number': 'TRX-${(_tickets.length + 1).toString().padLeft(6, '0')}',
+      'quantity': quantity,
+      'category': category,
+      'unitPrice': price,
+      'total': total,
+      'method': method,
+      'reference': normalizedRef,
+      'received': received,
+      'change': paid ? (received as int) - total : null,
+      'cashier': cashier,
+      'station': station,
+      'shiftId': shift['id'],
+      'createdAt': now,
+      'paidAt': paid ? now : null,
+      'paymentStatus': paid ? 'paid' : 'pending',
+      'paymentHistory': [
+        {
+          'at': now,
+          'by': cashier,
+          'action': paid ? 'paid' : 'pending',
+          'note': paid
+              ? 'Pembayaran tunai diterima di loket'
+              : 'Menunggu verifikasi Owner melalui kanal resmi',
+        },
+      ],
+      'token': paid && category == null ? 'wisata:${newToken()}' : null,
+    };
+    _commit(
+      [..._tickets, record],
+      audit: _log(
+        cashier,
+        paid ? 'Pembayaran tunai' : 'Pembayaran tertunda',
+        record['number'] as String,
+      ),
+    );
+    return _public(record, receipt: true);
+  }
+
+  Json createCart(Json input, String cashier, {String? station}) {
+    final orderId = input['orderId'];
+    final method = input['method'];
+    final rawLines = input['lines'];
+    final rawClientTickets = input['clientTickets'];
+    final clientOrderNo = input['clientOrderNo'];
+    final received = input['received'];
+    final rawReference = input['reference'];
+    final proofImage = input['proofImage'];
+    final transferAccountId = input['transferAccountId'];
+    if (orderId is! String ||
+        !RegExp(r'^[A-Za-z0-9_-]{16,80}$').hasMatch(orderId) ||
+        !['tunai', 'qris', 'transfer'].contains(method) ||
+        rawLines is! List ||
+        rawLines.isEmpty ||
+        rawLines.length > 20) {
+      throw const ApiError(422, 'invalid_cart', 'Periksa keranjang transaksi.');
+    }
+    final normalizedReference = rawReference is String
+        ? rawReference.trim()
+        : null;
+    final lines = <({String? category, int quantity, int price, int total})>[];
+    final uniqueCategories = <String?>{};
+    for (final raw in rawLines) {
+      if (raw is! Json) {
+        throw const ApiError(422, 'invalid_cart', 'Periksa isi keranjang.');
+      }
+      final category = raw['category'];
+      final quantity = raw['quantity'];
+      final quote = raw['quote'];
+      if ((category != null && category is! String) ||
+          quantity is! int ||
+          quantity < 1 ||
+          quantity > 100000 ||
+          quote is! int ||
+          !uniqueCategories.add(category as String?)) {
+        throw const ApiError(
+          422,
+          'invalid_cart',
+          'Periksa jumlah dan jenis tiket.',
+        );
+      }
+      var price = _settings['admissionRate'] as int;
+      if (category != null) {
+        final parking = (_settings['parkingRates'] as List)
+            .cast<Json>()
+            .where((row) => row['name'] == category && row['active'] == true)
+            .firstOrNull;
+        if (parking == null) {
+          throw const ApiError(
+            422,
+            'invalid_parking',
+            'Kategori parkir tidak tersedia.',
+          );
+        }
+        price = parking['price'] as int;
+      }
+      if (quote != price) {
+        throw const ApiError(
+          422,
+          'rate_changed',
+          'Tarif berubah. Periksa keranjang.',
+        );
+      }
+      final total = quantity * price;
+      if (total > 99999999999) {
+        throw const ApiError(
+          422,
+          'invalid_cart',
+          'Total transaksi terlalu besar.',
+        );
+      }
+      lines.add((
+        category: category,
+        quantity: quantity,
+        price: price,
+        total: total,
+      ));
+    }
+    final total = lines.fold<int>(0, (sum, line) => sum + line.total);
+    if (total > 99999999999) {
+      throw const ApiError(
+        422,
+        'invalid_cart',
+        'Total transaksi terlalu besar.',
+      );
+    }
+    List<Json>? clientTickets;
+    if (rawClientTickets != null) {
+      if (rawClientTickets is! List ||
+          rawClientTickets.length != lines.length ||
+          clientOrderNo is! String ||
+          !RegExp(r'^ORD-[A-Z0-9_-]{8,48}$').hasMatch(clientOrderNo)) {
+        throw const ApiError(
+          422,
+          'invalid_cart_identity',
+          'Identitas transaksi offline tidak valid.',
+        );
+      }
+      clientTickets = [];
+      final numbers = <String>{};
+      final tokens = <String>{};
+      for (var index = 0; index < lines.length; index++) {
+        final item = rawClientTickets[index];
+        if (item is! Json) {
+          throw const ApiError(
+            422,
+            'invalid_cart_identity',
+            'Identitas tiket tidak valid.',
+          );
+        }
+        final number = item['number'];
+        final token = item['token'];
+        final needsToken = lines[index].category == null;
+        if (number is! String ||
+            !RegExp(r'^TRX-[A-Z0-9_-]{8,48}$').hasMatch(number) ||
+            !numbers.add(number) ||
+            (needsToken &&
+                (token is! String ||
+                    !RegExp(r'^wisata:[A-Za-z0-9_-]{32,64}$').hasMatch(token) ||
+                    !tokens.add(token))) ||
+            (!needsToken && token != null)) {
+          throw const ApiError(
+            422,
+            'invalid_cart_identity',
+            'Identitas tiket atau QR tidak valid.',
+          );
+        }
+        clientTickets.add({'number': number, 'token': token});
+      }
+    }
+    final signature = jsonEncode({
+      'method': method,
+      'lines': [
+        for (final line in lines)
+          {
+            'category': line.category,
+            'quantity': line.quantity,
+            'quote': line.price,
+          },
+      ],
+      'received': received,
+      'reference': normalizedReference,
+      'transferAccountId': transferAccountId,
+      'clientOrderNo': clientOrderNo,
+      'clientTickets': clientTickets,
+    });
+    final existing = _tickets.where((row) => row['cartId'] == orderId).toList();
+    if (existing.isNotEmpty) {
+      if (existing.any((row) => row['cartSignature'] != signature)) {
+        throw const ApiError(
+          409,
+          'request_conflict',
+          'Keranjang ini sudah tersimpan dengan rincian berbeda.',
+        );
+      }
+      return {
+        'orderId': orderId,
+        'orderNo': existing.first['orderNo'],
+        'total': total,
+        'method': method,
+        'receivedTotal': method == 'tunai'
+            ? existing.fold<int>(
+                0,
+                (sum, row) => sum + (row['received'] as int),
+              )
+            : null,
+        'change': method == 'tunai'
+            ? existing.fold<int>(
+                0,
+                (sum, row) => sum + ((row['change'] as int?) ?? 0),
+              )
+            : null,
+        'tickets': [for (final row in existing) _public(row, receipt: true)],
+      };
+    }
+    if (station == null || currentShift(station)?['cashier'] != cashier) {
+      throw const ApiError(
+        409,
+        'shift_required',
+        'Buka shift sebelum mencatat transaksi.',
+      );
+    }
+    if (clientOrderNo != null &&
+        (_tickets.any((row) => row['orderNo'] == clientOrderNo) ||
+            clientTickets!.any(
+              (identity) => _tickets.any(
+                (row) =>
+                    row['number'] == identity['number'] ||
+                    row['token'] == identity['token'] ||
+                    row['offlineToken'] == identity['token'],
+              ),
+            ))) {
+      throw const ApiError(
+        409,
+        'client_ticket_conflict',
+        'Identitas tiket sudah pernah dipakai. Periksa order yang sama.',
+      );
+    }
+    if (!(_settings['methods'] as List).contains(method)) {
+      throw const ApiError(
+        422,
+        'method_inactive',
+        'Metode pembayaran tidak aktif.',
+      );
+    }
+    final dynamicQris =
+        method == 'qris' && _settings['qrisAutoEnabled'] == true;
+    if (method == 'qris' &&
+        (staticQris == null || staticQris!.trim().isEmpty)) {
+      throw const ApiError(
+        503,
+        'qris_unconfigured',
+        'Payload QRIS statis belum dipasang di server.',
+      );
+    }
+    Json? transferAccount;
+    if (method == 'transfer') {
+      transferAccount = (_settings['transferAccounts'] as List)
+          .cast<Json>()
+          .where(
+            (row) => row['id'] == transferAccountId && row['active'] == true,
+          )
+          .firstOrNull;
+      if (transferAccount == null) {
+        throw const ApiError(
+          422,
+          'transfer_account_required',
+          'Pilih rekening transfer aktif milik Owner.',
+        );
+      }
+    }
+    final needsProof =
+        method == 'transfer' || (method == 'qris' && !dynamicQris);
+    if (needsProof) {
+      if (proofImage is! String || proofImage.length > 1400000) {
+        throw const ApiError(
+          422,
+          'payment_proof_required',
+          'Foto bukti pembayaran wajib diambil dari kamera.',
+        );
+      }
+      try {
+        final bytes = base64Decode(proofImage);
+        if (bytes.length < 100 ||
+            bytes.length > 1000000 ||
+            !(bytes.length > 3 && bytes[0] == 0xff && bytes[1] == 0xd8 ||
+                bytes.length > 8 && bytes[0] == 0x89 && bytes[1] == 0x50)) {
+          throw const FormatException();
+        }
+      } on FormatException {
+        throw const ApiError(
+          422,
+          'payment_proof_invalid',
+          'Foto bukti tidak valid atau terlalu besar.',
+        );
+      }
+    }
+    if (method == 'tunai' &&
+        (received is! int || received < total || received > 99999999999)) {
+      throw const ApiError(
+        422,
+        'insufficient_cash',
+        'Nominal tunai tidak mencukupi.',
+      );
+    }
+    if (method == 'transfer' &&
+        (normalizedReference == null ||
+            normalizedReference.isEmpty ||
+            normalizedReference.length > 100)) {
+      throw const ApiError(
+        422,
+        'reference_required',
+        'Isi referensi pembayaran.',
+      );
+    }
+    if (method == 'transfer') {
+      final referenceKey = normalizedReference!.toUpperCase();
+      final duplicate = _tickets.any((row) {
+        final status = _payStatus(row);
+        return row['method'] == method &&
+            status != 'failed' &&
+            status != 'cancelled' &&
+            (row['reference'] as String?)?.trim().toUpperCase() == referenceKey;
+      });
+      if (duplicate) {
+        throw const ApiError(
+          409,
+          'duplicate_reference',
+          'Referensi pembayaran sudah tercatat.',
+        );
+      }
+    }
+    final paid = method == 'tunai' || (method == 'qris' && !dynamicQris);
+    int? qrisAmount;
+    String? qrisPayload;
+    int? qrisUniqueCode;
+    if (method == 'qris' && dynamicQris) {
+      final reserved = _tickets
+          .where((row) => _qrisAmountReserved(row, DateTime.now().toUtc()))
+          .map((row) => row['qrisAmount'])
+          .whereType<int>()
+          .toSet();
+      for (var code = 1; code <= 999; code++) {
+        if (total + code <= 99999999999 && !reserved.contains(total + code)) {
+          qrisUniqueCode = code;
+          qrisAmount = total + code;
+          break;
+        }
+      }
+      if (qrisAmount == null) {
+        throw const ApiError(
+          409,
+          'qris_queue_full',
+          'Antrean QRIS untuk nominal ini penuh. Coba lagi sebentar.',
+        );
+      }
+      qrisPayload = _dynamicQris(staticQris!, qrisAmount);
+    } else if (method == 'qris') {
+      qrisAmount = total;
+      qrisPayload = staticQris;
+    }
+    final now = _now();
+    final qrisExpiresAt = dynamicQris
+        ? DateTime.now()
+              .toUtc()
+              .add(const Duration(minutes: 60))
+              .toIso8601String()
+        : null;
+    final orderNo =
+        clientOrderNo ??
+        'ORD-${(_tickets.length + 1).toString().padLeft(6, '0')}';
+    var remainingCash = paid ? received as int : 0;
+    final created = <Json>[];
+    for (var index = 0; index < lines.length; index++) {
+      final line = lines[index];
+      final clientTicket = clientTickets == null ? null : clientTickets[index];
+      final last = index == lines.length - 1;
+      final lineReceived = paid ? (last ? remainingCash : line.total) : null;
+      if (paid && !last) remainingCash -= line.total;
+      final record = <String, dynamic>{
+        'requestId': '$orderId-${index + 1}',
+        'cartId': orderId,
+        'orderNo': orderNo,
+        'cartIndex': index + 1,
+        'cartSize': lines.length,
+        'cartSignature': signature,
+        'number':
+            clientTicket?['number'] ??
+            'TRX-${(_tickets.length + index + 1).toString().padLeft(6, '0')}',
+        'quantity': line.quantity,
+        'category': line.category,
+        'unitPrice': line.price,
+        'total': line.total,
+        'method': method,
+        'reference': normalizedReference,
+        if (transferAccount != null) 'transferAccount': transferAccount,
+        if (index == 0 && needsProof && proofImage is String) ...{
+          'paymentProofImage': proofImage,
+          'paymentProofBy': cashier,
+          'paymentProofAt': now,
+        },
+        if (method == 'qris') ...{
+          'qrisAmount': qrisAmount,
+          'qrisUniqueCode': qrisUniqueCode,
+          'qrisPayload': qrisPayload,
+          'qrisExpiresAt': qrisExpiresAt,
+        },
+        'received': lineReceived,
+        'change': paid && last ? lineReceived! - line.total : (paid ? 0 : null),
+        'cashier': cashier,
+        'station': station,
+        'shiftId': currentShift(station)!['id'],
+        'createdAt': now,
+        'paidAt': paid ? now : null,
+        'paymentStatus': paid ? 'paid' : 'pending',
+        'paymentHistory': [
+          {
+            'at': now,
+            'by': cashier,
+            'action': paid ? 'paid' : 'pending',
+            'note': paid
+                ? method == 'tunai'
+                      ? 'Pembayaran tunai diterima di loket'
+                      : 'QRIS statis diperiksa loket; foto bukti tersimpan'
+                : 'Menunggu verifikasi Owner melalui kanal resmi',
+          },
+        ],
+        if (line.category == null && clientTicket?['token'] is String)
+          'offlineToken': clientTicket!['token'],
+        'token': paid && line.category == null
+            ? (clientTicket?['token'] as String? ?? 'wisata:${newToken()}')
+            : null,
+      };
+      created.add(record);
+    }
+    _commit(
+      [..._tickets, ...created],
+      audit: _log(
+        cashier,
+        paid ? 'Keranjang dibayar tunai' : 'Keranjang menunggu pembayaran',
+        '$orderId · ${created.length} item · ${_rupiah(total)}',
+      ),
+    );
+    return {
+      'orderId': orderId,
+      'orderNo': orderNo,
+      'total': total,
+      'method': method,
+      if (method == 'qris') ...{
+        'paymentAmount': qrisAmount,
+        'qrisUniqueCode': qrisUniqueCode,
+        'qrisPayload': qrisPayload,
+      },
+      'receivedTotal': paid ? received : null,
+      'change': paid ? (received as int) - total : null,
+      'tickets': [for (final row in created) _public(row, receipt: true)],
+    };
+  }
+
+  Json settleQrisNotification(int amount, String source) {
+    if (amount < 1 || amount > 99999999999) {
+      throw const ApiError(
+        422,
+        'invalid_amount',
+        'Nominal notifikasi tidak valid.',
+      );
+    }
+    final nowUtc = DateTime.now().toUtc();
+    final candidates = _tickets
+        .where(
+          (row) =>
+              row['method'] == 'qris' &&
+              row['qrisAmount'] == amount &&
+              _payStatus(row) == 'pending' &&
+              _qrisPendingActive(row, nowUtc),
+        )
+        .toList();
+    final groups = <String, List<Json>>{};
+    for (final row in candidates) {
+      final id = row['cartId'] as String? ?? row['number'] as String;
+      groups.putIfAbsent(id, () => []).add(row);
+    }
+    if (groups.length != 1) {
+      if (groups.isEmpty) {
+        final paid = _tickets
+            .where(
+              (row) =>
+                  row['method'] == 'qris' &&
+                  row['qrisAmount'] == amount &&
+                  _payStatus(row) == 'paid',
+            )
+            .toList();
+        if (paid.isNotEmpty) {
+          return {
+            'ok': true,
+            'alreadyPaid': true,
+            'orderId': paid.first['cartId'],
+            'amount': amount,
+          };
+        }
+      }
+      throw ApiError(
+        groups.isEmpty ? 404 : 409,
+        groups.isEmpty ? 'qris_order_not_found' : 'qris_amount_ambiguous',
+        groups.isEmpty
+            ? 'Tidak ada order QRIS menunggu dengan nominal ini.'
+            : 'Nominal cocok ke beberapa order. Perlu cek manual.',
+      );
+    }
+    final cartId = groups.keys.single;
+    final group = _tickets
+        .where(
+          (row) =>
+              (row['cartId'] as String? ?? row['number'] as String) == cartId,
+        )
+        .toList();
+    if (group.any(
+      (row) => _payStatus(row) != 'pending' || row['method'] != 'qris',
+    )) {
+      throw const ApiError(
+        409,
+        'qris_order_changed',
+        'Status order berubah. Periksa transaksi.',
+      );
+    }
+    final now = _now();
+    final settled = <String, Json>{
+      for (final row in group)
+        row['number'] as String: {
+          ...row,
+          'paidAt': now,
+          'paymentStatus': 'paid',
+          'verifiedBy': source,
+          'verificationEvidence': 'QRIS otomatis · ${_rupiah(amount)}',
+          'paymentHistory': [
+            ...(row['paymentHistory'] as List? ?? []).cast<Json>(),
+            {
+              'at': now,
+              'by': source,
+              'action': 'paid',
+              'note': 'QRIS cocok · ${_rupiah(amount)}',
+            },
+          ],
+          'token': row['category'] == null
+              ? (row['offlineToken'] as String? ?? 'wisata:${newToken()}')
+              : null,
+        },
+    };
+    _commit(
+      [for (final row in _tickets) settled[row['number']] ?? row],
+      audit: _log(
+        source,
+        'QRIS otomatis lunas',
+        '$cartId · ${_rupiah(amount)}',
+      ),
+    );
+    return {
+      'orderId': cartId,
+      'amount': amount,
+      'tickets': [
+        for (final row in group)
+          _public(settled[row['number']]!, receipt: true),
+      ],
+    };
+  }
+
+  Json verifyPayment(String number, String owner, String evidence) {
+    final ticket = _tickets.where((t) => t['number'] == number).firstOrNull;
+    if (ticket == null) {
+      throw const ApiError(404, 'not_found', 'Transaksi tidak ditemukan.');
+    }
+    final cartId = ticket['cartId'] as String?;
+    final group = cartId == null
+        ? [ticket]
+        : _tickets.where((row) => row['cartId'] == cartId).toList();
+    final status = _payStatus(ticket);
+    if (status == 'paid') return _public(ticket);
+    if (group.any((row) => _payStatus(row) != 'pending')) {
+      throw ApiError(
+        409,
+        'invalid_transition',
+        'Pembayaran berstatus ${_payLabel(status)} dan tidak dapat ditandai lunas.',
+      );
+    }
+    if (_tickets.any(
+      (other) =>
+          other != ticket &&
+          (cartId == null || other['cartId'] != cartId) &&
+          other['method'] == ticket['method'] &&
+          _payStatus(other) == 'paid' &&
+          (other['reference'] as String?)?.trim().toUpperCase() ==
+              (ticket['reference'] as String).trim().toUpperCase(),
+    )) {
+      throw const ApiError(
+        409,
+        'duplicate_payment',
+        'Referensi pembayaran ini sudah digunakan.',
+      );
+    }
+    final now = _now();
+    final verified = <String, Json>{
+      for (final row in group)
+        row['number'] as String: {
+          ...row,
+          'paidAt': now,
+          'paymentStatus': 'paid',
+          'verifiedBy': owner,
+          'verificationEvidence': evidence,
+          'paymentHistory': [
+            ...(row['paymentHistory'] as List? ?? []).cast<Json>(),
+            {'at': now, 'by': owner, 'action': 'paid', 'note': evidence},
+          ],
+          'token': row['category'] == null
+              ? (row['offlineToken'] as String? ?? 'wisata:${newToken()}')
+              : null,
+        },
+    };
+    _commit([
+      for (final row in _tickets) verified[row['number']] ?? row,
+    ], audit: _log(owner, 'Verifikasi pembayaran', cartId ?? number));
+    return _public(verified[number]!);
+  }
+
+  Json markPayment(String number, String owner, String action, String reason) {
+    if (!['failed', 'cancelled'].contains(action)) {
+      throw const ApiError(
+        422,
+        'invalid_action',
+        'Pilih status gagal atau dibatalkan.',
+      );
+    }
+    final ticket = _tickets.where((t) => t['number'] == number).firstOrNull;
+    if (ticket == null) {
+      throw const ApiError(404, 'not_found', 'Transaksi tidak ditemukan.');
+    }
+    final cartId = ticket['cartId'] as String?;
+    final group = cartId == null
+        ? [ticket]
+        : _tickets.where((row) => row['cartId'] == cartId).toList();
+    final status = _payStatus(ticket);
+    if (group.any((row) => _payStatus(row) != 'pending')) {
+      throw ApiError(
+        409,
+        'invalid_transition',
+        status == 'paid'
+            ? 'Pembayaran sudah lunas dan tidak dapat diubah menjadi ${_payLabel(action)}.'
+            : 'Pembayaran sudah berstatus ${_payLabel(status)}.',
+      );
+    }
+    final now = _now();
+    final updated = <String, Json>{
+      for (final row in group)
+        row['number'] as String: {
+          ...row,
+          'paymentStatus': action,
+          'paymentHistory': [
+            ...(row['paymentHistory'] as List? ?? []).cast<Json>(),
+            {'at': now, 'by': owner, 'action': action, 'note': reason},
+          ],
+        },
+    };
+    _commit(
+      [for (final row in _tickets) updated[row['number']] ?? row],
+      audit: _log(
+        owner,
+        action == 'failed'
+            ? 'Pembayaran ditandai gagal'
+            : 'Pembayaran dibatalkan',
+        '${cartId ?? number} · $reason',
+      ),
+    );
+    return _public(updated[number]!);
+  }
+
+  static String _payLabel(String status) => switch (status) {
+    'paid' => 'lunas',
+    'failed' => 'gagal',
+    'cancelled' => 'dibatalkan',
+    _ => 'menunggu verifikasi',
+  };
+
+  Json _findToken(String token) {
+    if (token.isEmpty) {
+      throw const ApiError(404, 'invalid_ticket', 'Kode tiket tidak valid.');
+    }
+    return _tickets.where((t) => t['token'] == token).firstOrNull ??
+        (throw const ApiError(
+          404,
+          'invalid_ticket',
+          'Tiket tidak sah atau pembayaran belum terverifikasi.',
+        ));
+  }
+
+  Json inspect(String token) => _public(_findToken(token));
+
+  void _appendScan({
+    required String user,
+    String? station,
+    required String action,
+    required String result,
+    String? code,
+    String? number,
+    int? people,
+    String? message,
+  }) {
+    final row = <String, dynamic>{
+      'id': 'SCAN-${(_scans.length + 1).toString().padLeft(6, '0')}',
+      'at': _now(),
+      'user': user,
+      'station': station,
+      'action': action,
+      'result': result,
+      'code': code,
+      'number': number,
+      'people': people,
+      'message': message,
+    };
+    _commit(_tickets, scans: [..._scans, row]);
+  }
+
+  void recordRejection(
+    String user,
+    String? station,
+    String action,
+    ApiError error, {
+    String? number,
+  }) {
+    _appendScan(
+      user: user,
+      station: station,
+      action: action,
+      result: 'rejected',
+      code: error.code,
+      number: number,
+      message: error.message,
+    );
+    recordActivity(
+      user,
+      action == 'check' ? 'Pemindaian ditolak' : 'Validasi ditolak',
+      error.code,
+    );
+  }
+
+  Json checkTicket(String token, String validator, String? station) {
+    try {
+      final ticket = _findToken(token);
+      _appendScan(
+        user: validator,
+        station: station,
+        action: 'check',
+        result: 'valid',
+        number: ticket['number'] as String,
+        people: ticket['quantity'] as int,
+      );
+      return _public(ticket);
+    } on ApiError catch (error) {
+      recordRejection(validator, station, 'check', error);
+      rethrow;
+    }
+  }
+
+  Json admitTicket(
+    String token,
+    String requestId,
+    String validator,
+    String? station,
+  ) {
+    String? number;
+    try {
+      final ticket = _findToken(token);
+      number = ticket['number'] as String;
+      if (ticket['usedAt'] != null) {
+        if (ticket['validator'] == validator &&
+            ticket['validatedRequest'] == requestId) {
+          return _public(ticket);
+        }
+        throw const ApiError(
+          409,
+          'already_used',
+          'Tiket sudah digunakan. Jangan izinkan masuk ulang.',
+        );
+      }
+      final now = _now();
+      final scan = <String, dynamic>{
+        'id': 'SCAN-${(_scans.length + 1).toString().padLeft(6, '0')}',
+        'at': now,
+        'user': validator,
+        'station': station,
+        'action': 'admit',
+        'result': 'admitted',
+        'code': null,
+        'number': number,
+        'people': ticket['quantity'] as int,
+        'message': 'Rombongan masuk',
+      };
+      final updated = {
+        ...ticket,
+        'usedAt': now,
+        'validator': validator,
+        'validatedRequest': requestId,
+        'validatorStation': station,
+      };
+      _commit(
+        [
+          for (final row in _tickets)
+            if (row == ticket) updated else row,
+        ],
+        scans: [..._scans, scan],
+        audit: _log(validator, 'Validasi tiket', number),
+      );
+      return _public(updated);
+    } on ApiError catch (error) {
+      recordRejection(validator, station, 'admit', error, number: number);
+      rethrow;
+    }
+  }
+
+  List<Json> scansFor(String role, String user) => [
+    for (final row in _scans.reversed)
+      if (role == 'owner' || row['user'] == user) row,
+  ].take(250).toList();
+
+  (DateTime, DateTime) _window(String period, [String? from, String? to]) {
+    final now = DateTime.now().toUtc().add(const Duration(hours: 7));
+    final today = DateTime.utc(now.year, now.month, now.day);
+    if (period == 'custom') {
+      DateTime? day(String? value) {
+        if (value == null || !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value)) {
+          return null;
+        }
+        final result = DateTime.tryParse('${value}T00:00:00Z');
+        return result?.toIso8601String().startsWith(value) == true
+            ? result
+            : null;
+      }
+
+      final first = day(from), last = day(to);
+      if (first == null ||
+          last == null ||
+          first.isAfter(last) ||
+          last.isAfter(today) ||
+          last.difference(first).inDays > 366) {
+        throw const ApiError(
+          422,
+          'invalid_period',
+          'Pilih awal dan akhir periode yang valid, maksimal 367 hari.',
+        );
+      }
+      return (first, last);
+    }
+    final start = switch (period) {
+      'week' => today.subtract(Duration(days: today.weekday - 1)),
+      'month' => DateTime.utc(now.year, now.month),
+      'year' => DateTime.utc(now.year),
+      _ => today,
+    };
+    return (start, today);
+  }
+
+  Json summary(
+    String period, {
+    String? fromDate,
+    String? toDate,
+    String? type,
+    String? status,
+    String? station,
+    String? cashier,
+    String? method,
+  }) {
+    final (start, today) = _window(period, fromDate, toDate);
+    final from = start.subtract(const Duration(hours: 7));
+    final until = today.add(const Duration(days: 1, hours: -7));
+    bool within(dynamic value) {
+      if (value is! String) return false;
+      final time = DateTime.parse(value);
+      return !time.isBefore(from) && time.isBefore(until);
+    }
+
+    String pick(String? value, Set<String> allowed, String label) {
+      final normalized = value == null || value.isEmpty ? 'all' : value;
+      if (!allowed.contains(normalized)) {
+        throw ApiError(422, 'invalid_filter', 'Filter $label tidak valid.');
+      }
+      return normalized;
+    }
+
+    final fType = pick(type, {'all', 'admission', 'parking'}, 'jenis');
+    final fStatus = pick(status, {
+      'all',
+      'paid',
+      'pending',
+      'failed',
+      'cancelled',
+    }, 'status');
+    final fMethod = pick(method, {
+      'all',
+      'tunai',
+      'qris',
+      'transfer',
+    }, 'metode');
+    final fStation = station == null || station.isEmpty ? 'all' : station;
+    final fCashier = cashier == null || cashier.isEmpty ? 'all' : cashier;
+    if (fStation.length > 60 || fCashier.length > 40) {
+      throw const ApiError(
+        422,
+        'invalid_filter',
+        'Filter loket atau petugas tidak valid.',
+      );
+    }
+    bool matches(Json row) {
+      if (fType == 'admission' && row['category'] != null) return false;
+      if (fType == 'parking' && row['category'] == null) return false;
+      if (fStatus != 'all' && _payStatus(row) != fStatus) return false;
+      if (fMethod != 'all' && row['method'] != fMethod) return false;
+      if (fStation != 'all' && row['station'] != fStation) return false;
+      if (fCashier != 'all' && row['cashier'] != fCashier) return false;
+      return true;
+    }
+
+    final scoped = _tickets
+        .where((t) => within(t['paidAt'] ?? t['createdAt']) && matches(t))
+        .toList();
+    final paid = scoped.where((t) => _payStatus(t) == 'paid').toList();
+    final paidOrders = paid
+        .map((row) => row['cartId'] as String? ?? row['number'] as String)
+        .toSet();
+    final verified = _tickets
+        .where(
+          (t) => _payStatus(t) == 'paid' && within(t['usedAt']) && matches(t),
+        )
+        .toList();
+    final admission = paid.where((t) => t['category'] == null).toList();
+    final parking = paid.where((t) => t['category'] != null).toList();
+    int sum(Iterable<Json> rows, String key) =>
+        rows.fold<int>(0, (amount, t) => amount + (t[key] as int));
+
+    String bucket(Json row, String field) {
+      final date = DateTime.parse(
+        row[field] as String,
+      ).toUtc().add(const Duration(hours: 7));
+      return period == 'today'
+          ? '${date.hour.toString().padLeft(2, '0')}.00'
+          : date.toIso8601String().substring(0, 10);
+    }
+
+    final incomeByBucket = <String, int>{};
+    for (final row in paid) {
+      final key = bucket(row, 'paidAt');
+      incomeByBucket.update(
+        key,
+        (value) => value + (row['total'] as int),
+        ifAbsent: () => row['total'] as int,
+      );
+    }
+    final peopleByBucket = <String, int>{};
+    for (final row in verified) {
+      final key = bucket(row, 'usedAt');
+      peopleByBucket.update(
+        key,
+        (value) => value + (row['quantity'] as int),
+        ifAbsent: () => row['quantity'] as int,
+      );
+    }
+    final chartKeys = {...incomeByBucket.keys, ...peopleByBucket.keys}.toList()
+      ..sort();
+    final stationNames = <String>{
+      ...(_settings['stations'] as List)
+          .cast<Json>()
+          .where((s) => s['kind'] == 'loket')
+          .map((s) => s['name'] as String),
+      for (final row in _tickets)
+        if (row['station'] is String) row['station'] as String,
+    }.toList()..sort();
+    final cashierNames =
+        _tickets.map((row) => row['cashier'] as String).toSet().toList()
+          ..sort();
+    final statusCounts = {
+      for (final status in ['paid', 'pending', 'failed', 'cancelled'])
+        status: scoped
+            .where((t) => _payStatus(t) == status)
+            .map((row) => row['cartId'] as String? ?? row['number'] as String)
+            .toSet()
+            .length,
+    };
+    return {
+      'from': start.toIso8601String().substring(0, 10),
+      'to': today.toIso8601String().substring(0, 10),
+      'income': sum(paid, 'total'),
+      'admissionIncome': sum(admission, 'total'),
+      'parkingIncome': sum(parking, 'total'),
+      'vehicles': sum(parking, 'quantity'),
+      'parkingBreakdown': {
+        for (final category
+            in parking.map((row) => row['category'] as String).toSet())
+          category: sum(
+            parking.where((row) => row['category'] == category),
+            'quantity',
+          ),
+      },
+      'methods': {
+        for (final item in ['tunai', 'qris', 'transfer'])
+          item: sum(paid.where((t) => t['method'] == item), 'total'),
+      },
+      'transactions': paidOrders.length,
+      'peopleSold': sum(admission, 'quantity'),
+      'peopleAdmitted': verified.fold<int>(
+        0,
+        (n, t) => n + (t['quantity'] as int),
+      ),
+      'pending': statusCounts['pending'],
+      'failed': statusCounts['failed'],
+      'cancelled': statusCounts['cancelled'],
+      'statusCounts': statusCounts,
+      'trend': [
+        for (final key in chartKeys)
+          {
+            'label': key,
+            'people': peopleByBucket[key] ?? 0,
+            'income': incomeByBucket[key] ?? 0,
+          },
+      ],
+      'filters': {
+        'type': fType,
+        'status': fStatus,
+        'station': fStation,
+        'cashier': fCashier,
+        'method': fMethod,
+      },
+      'facets': {'stations': stationNames, 'cashiers': cashierNames},
+      'rows': [for (final row in scoped.reversed) _public(row)],
+    };
+  }
+
+  Json recordCamera(Json input) {
+    final source = input['source'];
+    final eventId = input['eventId'];
+    final metric = input['metric'];
+    final direction = input['direction'];
+    final count = input['count'];
+    final startText = input['start'];
+    final endText = input['end'];
+    final isoZone = RegExp(r'(Z|[+-]\d\d:\d\d)$');
+    final start = startText is String && isoZone.hasMatch(startText)
+        ? DateTime.tryParse(startText)
+        : null;
+    final end = endText is String && isoZone.hasMatch(endText)
+        ? DateTime.tryParse(endText)
+        : null;
+    if (source is! String ||
+        source.trim().isEmpty ||
+        source.length > 60 ||
+        eventId is! String ||
+        eventId.isEmpty ||
+        eventId.length > 120 ||
+        !['people', 'vehicles'].contains(metric) ||
+        !['in', 'out'].contains(direction) ||
+        count is! int ||
+        count < 0 ||
+        count > 10000000 ||
+        start == null ||
+        end == null ||
+        !start.isBefore(end) ||
+        end.isAfter(DateTime.now().toUtc())) {
+      throw const ApiError(
+        422,
+        'invalid_camera_event',
+        'Kirim satu interval yang sudah selesai, dengan zona waktu, sumber, metrik, arah, dan hitungan.',
+      );
+    }
+    final event = <String, dynamic>{
+      'source': source.trim(),
+      'eventId': eventId,
+      'metric': metric,
+      'direction': direction,
+      'count': count,
+      'start': start.toUtc().toIso8601String(),
+      'end': end.toUtc().toIso8601String(),
+    };
+    for (final previous in _camera) {
+      if (previous['source'] != event['source']) continue;
+      if (previous['eventId'] == eventId) {
+        if (event.entries.every(
+          (entry) => previous[entry.key] == entry.value,
+        )) {
+          return {'duplicate': true};
+        }
+        throw const ApiError(
+          409,
+          'camera_event_conflict',
+          'ID kiriman ini sudah dipakai untuk data berbeda.',
+        );
+      }
+      if (previous['metric'] == metric &&
+          previous['direction'] == direction &&
+          start.isBefore(DateTime.parse(previous['end'] as String)) &&
+          end.isAfter(DateTime.parse(previous['start'] as String))) {
+        throw const ApiError(
+          409,
+          'overlapping_camera_event',
+          'Interval bertumpang tindih untuk sumber, metrik, dan arah yang sama.',
+        );
+      }
+    }
+    event['receivedAt'] = _now();
+    _commit(_tickets, camera: [..._camera, event]);
+    return {'duplicate': false};
+  }
+
+  Json recordVigiAlarm(Json input) {
+    final deviceName = input['device_name'];
+    final ip = input['ip'];
+    final mac = input['mac'];
+    final events = input['event_list'];
+    if (events is! List || events.length > 32) {
+      throw const ApiError(
+        422,
+        'invalid_camera_alarm',
+        'Format alarm kamera tidak valid.',
+      );
+    }
+    final source = deviceName is String && deviceName.trim().isNotEmpty
+        ? deviceName.trim().substring(0, min(deviceName.trim().length, 80))
+        : 'Kamera VIGI';
+    final receivedAt = _now();
+    final next = [..._cameraAlerts];
+    var inserted = 0;
+    for (final raw in events) {
+      if (raw is! Json) continue;
+      final eventTypeRaw = raw['event_type'];
+      final eventType = eventTypeRaw is List
+          ? eventTypeRaw.whereType<String>().join(', ')
+          : eventTypeRaw is String
+          ? eventTypeRaw
+          : '';
+      final timeRaw = raw['dateTime'];
+      if (eventType.trim().isEmpty || timeRaw is! String) continue;
+      final parsedTime = _parseVigiTime(timeRaw);
+      if (parsedTime == null ||
+          parsedTime.isAfter(
+            DateTime.now().toUtc().add(const Duration(minutes: 5)),
+          )) {
+        continue;
+      }
+      final cleanType = eventType.trim().substring(
+        0,
+        min(eventType.trim().length, 100),
+      );
+      final eventId =
+          '${mac is String
+              ? mac
+              : ip is String
+              ? ip
+              : source}|${parsedTime.toIso8601String()}|$cleanType|${raw['camera'] ?? ''}';
+      if (next.any((row) => row['id'] == eventId)) continue;
+      final typeLower = cleanType.toLowerCase();
+      final category = typeLower.contains('vehicle')
+          ? 'Kendaraan'
+          : typeLower.contains('people') || typeLower.contains('human')
+          ? 'Orang'
+          : typeLower.contains('intrusion')
+          ? 'Intrusi'
+          : typeLower.contains('line')
+          ? 'Garis'
+          : 'Gerakan';
+      final objectCount = raw['obj_num'];
+      next.add({
+        'id': eventId,
+        'source': source,
+        'category': category,
+        'eventType': cleanType,
+        'occurredAt': parsedTime.toIso8601String(),
+        'receivedAt': receivedAt,
+        if (ip is String && ip.length <= 45) 'deviceIp': ip,
+        if (objectCount is int && objectCount >= 0 && objectCount <= 1000)
+          'objectCount': objectCount,
+        if (raw['direction'] is String)
+          'direction': (raw['direction'] as String).substring(
+            0,
+            min((raw['direction'] as String).length, 40),
+          ),
+      });
+      inserted++;
+    }
+    if (inserted > 0) {
+      final bounded = next.length <= 5000
+          ? next
+          : next.sublist(next.length - 5000);
+      _commit(_tickets, cameraAlerts: bounded);
+    }
+    return {'accepted': inserted};
+  }
+
+  DateTime? _parseVigiTime(String value) {
+    final trimmed = value.trim();
+    final hasZone = RegExp(
+      r'(Z|[+-]\d\d:\d\d)$',
+      caseSensitive: false,
+    ).hasMatch(trimmed);
+    final iso = DateTime.tryParse(
+      hasZone ? trimmed : '${trimmed.replaceFirst(' ', 'T')}+07:00',
+    );
+    if (iso != null) return iso.isUtc ? iso : iso.toUtc();
+    final compact = RegExp(
+      r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$',
+    ).firstMatch(trimmed);
+    if (compact == null) return null;
+    final local = DateTime.tryParse(
+      '${compact[1]}-${compact[2]}-${compact[3]}T${compact[4]}:${compact[5]}:${compact[6]}+07:00',
+    );
+    return local?.toUtc();
+  }
+
+  Json cameraSummary(String period, {String? fromDate, String? toDate}) {
+    final (start, today) = _window(period, fromDate, toDate);
+    final from = start.subtract(const Duration(hours: 7));
+    final until = today.add(const Duration(days: 1, hours: -7));
+    final groups = <(String, String, String), List<Json>>{};
+    for (final row in _camera) {
+      final key = (
+        row['source'] as String,
+        row['metric'] as String,
+        row['direction'] as String,
+      );
+      (groups[key] ??= []).add(row);
+    }
+    return {
+      'from': start.toIso8601String().substring(0, 10),
+      'to': today.toIso8601String().substring(0, 10),
+      'sources': [
+        for (final rows in groups.values)
+          _cameraGroup(rows, from, until, period),
+      ],
+      'alerts': [
+        for (final row in _cameraAlerts.reversed)
+          if (!DateTime.parse(row['occurredAt'] as String).isBefore(from) &&
+              !DateTime.parse(row['occurredAt'] as String).isAfter(until))
+            row,
+      ].take(100).toList(),
+    };
+  }
+
+  Json _cameraGroup(
+    List<Json> rows,
+    DateTime from,
+    DateTime until,
+    String period,
+  ) {
+    final ordered = [...rows]
+      ..sort(
+        (a, b) => DateTime.parse(
+          b['end'] as String,
+        ).compareTo(DateTime.parse(a['end'] as String)),
+      );
+    final latest = ordered.first;
+    final selected = ordered
+        .where(
+          (row) =>
+              !DateTime.parse(row['start'] as String).isBefore(from) &&
+              !DateTime.parse(row['end'] as String).isAfter(until),
+        )
+        .toList();
+    final stale =
+        period == 'today' &&
+        DateTime.now().toUtc().difference(
+              DateTime.parse(latest['end'] as String),
+            ) >
+            const Duration(minutes: 30);
+    return {
+      'source': latest['source'],
+      'metric': latest['metric'],
+      'direction': latest['direction'],
+      'lastCountedAt': latest['end'],
+      'receivedAt': latest['receivedAt'],
+      'stale': stale,
+      'status': stale
+          ? 'stale'
+          : period == 'today'
+          ? 'active'
+          : 'historical',
+      'total': selected.isEmpty
+          ? null
+          : selected.fold<int>(0, (n, row) => n + (row['count'] as int)),
+      'intervals': selected
+          .take(50)
+          .map(
+            (row) => {
+              'start': row['start'],
+              'end': row['end'],
+              'count': row['count'],
+            },
+          )
+          .toList(),
+    };
+  }
+
+  Future<void> close() async {
+    _lock.closeSync();
+    await _persistence?.close();
+  }
+}
