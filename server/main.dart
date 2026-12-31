@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:cryptography/cryptography.dart';
 
@@ -173,12 +174,6 @@ class Service {
   final _sessions = <String, ({String user, String role, DateTime expires})>{};
   final _attempts = <String, ({DateTime until, int count})>{};
   final _shiftPinAttempts = <String, ({DateTime until, int count})>{};
-  static final _passwordKdf = Pbkdf2(
-    macAlgorithm: Hmac.sha256(),
-    iterations: 600000,
-    bits: 256,
-  );
-
   String _clientAddress(HttpRequest request, {String fallback = 'unknown'}) {
     final remote = request.connectionInfo?.remoteAddress;
     final forwarded = request.headers.value('CF-Connecting-IP')?.trim();
@@ -225,11 +220,19 @@ class Service {
       field: row[field],
   };
 
-  Future<List<int>> _passwordBytes(String password, String salt) async =>
-      (await _passwordKdf.deriveKey(
-        secretKey: SecretKey(utf8.encode(password)),
-        nonce: base64Url.decode(salt),
-      )).extractBytes();
+  Future<List<int>> _passwordBytes(String password, String salt) =>
+      Isolate.run(() async {
+        final kdf = Pbkdf2(
+          macAlgorithm: Hmac.sha256(),
+          iterations: 600000,
+          bits: 256,
+        );
+        final key = await kdf.deriveKey(
+          secretKey: SecretKey(utf8.encode(password)),
+          nonce: base64Url.decode(salt),
+        );
+        return key.extractBytes();
+      });
 
   Future<bool> _checkPassword(Json? account, Object? password) async {
     if (account == null ||
