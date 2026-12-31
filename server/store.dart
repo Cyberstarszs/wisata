@@ -2496,10 +2496,25 @@ class TicketStore {
       );
       (groups[key] ??= []).add(row);
     }
+    final alertGroups = <(String, String), List<Json>>{};
+    for (final row in _cameraAlerts) {
+      final occurredAt = DateTime.parse(row['occurredAt'] as String);
+      if (occurredAt.isBefore(from) || occurredAt.isAfter(until)) continue;
+      final metric = switch (row['category']) {
+        'Orang' => 'people',
+        'Kendaraan' => 'vehicles',
+        _ => null,
+      };
+      if (metric == null) continue;
+      final key = (row['source'] as String, metric);
+      (alertGroups[key] ??= []).add(row);
+    }
     return {
       'from': start.toIso8601String().substring(0, 10),
       'to': today.toIso8601String().substring(0, 10),
       'sources': [
+        for (final entry in alertGroups.entries)
+          _cameraAlertGroup(entry.key.$1, entry.key.$2, entry.value, period),
         for (final rows in groups.values)
           _cameraGroup(rows, from, until, period),
       ],
@@ -2509,6 +2524,51 @@ class TicketStore {
               !DateTime.parse(row['occurredAt'] as String).isAfter(until))
             row,
       ].take(100).toList(),
+    };
+  }
+
+  Json _cameraAlertGroup(
+    String source,
+    String metric,
+    List<Json> rows,
+    String period,
+  ) {
+    final ordered = [...rows]
+      ..sort(
+        (a, b) => DateTime.parse(
+          b['occurredAt'] as String,
+        ).compareTo(DateTime.parse(a['occurredAt'] as String)),
+      );
+    final latest = ordered.first;
+    final stale =
+        period == 'today' &&
+        DateTime.now().toUtc().difference(
+              DateTime.parse(latest['receivedAt'] as String),
+            ) >
+            const Duration(minutes: 30);
+    return {
+      'source': source,
+      'metric': metric,
+      'direction': 'in',
+      'lastCountedAt': latest['occurredAt'],
+      'receivedAt': latest['receivedAt'],
+      'stale': stale,
+      'status': stale
+          ? 'stale'
+          : period == 'today'
+          ? 'active'
+          : 'historical',
+      'total': ordered.length,
+      'intervals': ordered
+          .take(50)
+          .map(
+            (row) => {
+              'start': row['occurredAt'],
+              'end': row['occurredAt'],
+              'count': 1,
+            },
+          )
+          .toList(),
     };
   }
 
