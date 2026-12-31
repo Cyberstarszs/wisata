@@ -6,6 +6,14 @@ import 'mysql_persistence.dart';
 
 typedef Json = Map<String, dynamic>;
 
+String _cameraIdentity(Json row) {
+  for (final key in ['deviceName', 'deviceIp', 'deviceMac']) {
+    final value = row[key];
+    if (value is String && value.trim().isNotEmpty) return value.trim();
+  }
+  return row['source']?.toString().trim() ?? '';
+}
+
 class ApiError implements Exception {
   const ApiError(this.status, this.code, this.message);
   final int status;
@@ -45,11 +53,24 @@ class TicketStore {
       opened = store;
       final storedState = await persistence.loadState();
       final state = storedState ?? <String, dynamic>{};
+      final cameraBefore = ((state['camera'] as List?) ?? []).cast<Json>();
+      final alertsBefore = ((state['cameraAlerts'] as List?) ?? [])
+          .cast<Json>();
       store._loadState(state);
       if (storedState == null) {
         store._queueFullState();
         await store.flush();
       } else {
+        store._captureListChanges('camera', cameraBefore, store._camera);
+        store._captureListChanges(
+          'cameraAlerts',
+          alertsBefore,
+          store._cameraAlerts,
+        );
+        if (store._pendingChanges.isNotEmpty) {
+          await persistence.saveChanges(store._pendingChanges.values.toList());
+          store._pendingChanges.clear();
+        }
         store._persistedRevision = store._revision;
       }
       return store;
@@ -76,8 +97,25 @@ class TicketStore {
     _tickets = normalizeTickets
         ? tickets.map(_normalizeTicket).toList()
         : tickets.toList();
-    _camera = ((state['camera'] as List?) ?? []).cast<Json>();
-    _cameraAlerts = ((state['cameraAlerts'] as List?) ?? []).cast<Json>();
+    _camera = ((state['camera'] as List?) ?? [])
+        .cast<Json>()
+        .where(
+          (row) =>
+              row['source']?.toString().trim().toLowerCase() != 'kamera pantai',
+        )
+        .toList();
+    _cameraAlerts = ((state['cameraAlerts'] as List?) ?? [])
+        .cast<Json>()
+        .where(
+          (row) =>
+              row['source']?.toString().trim().toLowerCase() != 'kamera pantai',
+        )
+        .map(
+          (row) => row['source'] == 'VIGI C320I'
+              ? <String, dynamic>{...row, 'source': _cameraIdentity(row)}
+              : row,
+        )
+        .toList();
     _settings = {..._settings, ...((state['settings'] as Json?) ?? {})};
     _users = ((state['users'] as List?) ?? []).cast<Json>();
     _audit = ((state['audit'] as List?) ?? []).cast<Json>();
@@ -237,6 +275,7 @@ class TicketStore {
     'cashVarianceTolerance': 5000,
     'qrisAutoEnabled': false,
     'transferAccounts': <Json>[],
+    'cameraSources': <Json>[],
     'stations': [
       {'name': 'Loket Utama', 'kind': 'loket', 'active': true},
       {'name': 'Pintu Utama', 'kind': 'validasi', 'active': true},
@@ -920,6 +959,7 @@ class TicketStore {
       }
     }
     final next = {
+      ..._settings,
       'name': name.trim(),
       'address': address.trim(),
       'admissionRate': rate,
@@ -928,6 +968,7 @@ class TicketStore {
       'cashVarianceTolerance': cashVarianceTolerance,
       'qrisAutoEnabled': qrisAutoEnabled,
       'transferAccounts': cleanTransferAccounts,
+      'cameraSources': _settings['cameraSources'] ?? <Json>[],
       'stations': cleanStations,
       'revision': (_settings['revision'] as int) + 1,
     };
@@ -1061,6 +1102,90 @@ class TicketStore {
       tariffHistory: [..._tariffHistory, ...tariffs],
     );
     return next;
+  }
+
+  Json saveCameraSources(Json body, String owner) {
+    final submitted = body['sources'];
+    if (submitted is! List || submitted.length > 16) {
+      throw const ApiError(
+        422,
+        'invalid_camera_sources',
+        'Daftar kamera tidak valid.',
+      );
+    }
+    final identities = <String>{};
+    final names = <String>{};
+    final clean = <Json>[];
+    for (final item in submitted) {
+      if (item is! Json ||
+          item['source'] is! String ||
+          item['name'] is! String ||
+          item['location'] is! String ||
+          !['people', 'vehicles'].contains(item['role'])) {
+        throw const ApiError(
+          422,
+          'invalid_camera_source',
+          'Periksa identitas, nama, lokasi, dan peran kamera.',
+        );
+      }
+      final source = (item['source'] as String).trim();
+      final name = (item['name'] as String).trim();
+      final location = (item['location'] as String).trim();
+      if (source.isEmpty ||
+          source.length > 100 ||
+          name.isEmpty ||
+          name.length > 60 ||
+          location.isEmpty ||
+          location.length > 100 ||
+          !identities.add(source.toLowerCase()) ||
+          !names.add(name.toLowerCase())) {
+        throw const ApiError(
+          422,
+          'invalid_camera_source',
+          'Nama dan identitas kamera harus unik dan lengkap.',
+        );
+      }
+      clean.add({
+        'source': source,
+        'name': name,
+        'location': location,
+        'role': item['role'],
+        'direction': ['in', 'out'].contains(item['direction'])
+            ? item['direction']
+            : 'in',
+        'activeFrom':
+            item['activeFrom'] is int &&
+                item['activeFrom'] >= 0 &&
+                item['activeFrom'] <= 23
+            ? item['activeFrom']
+            : 6,
+        'activeUntil':
+            item['activeUntil'] is int &&
+                item['activeUntil'] >= 1 &&
+                item['activeUntil'] <= 24
+            ? item['activeUntil']
+            : 22,
+      });
+    }
+    final next = {
+      ..._settings,
+      'cameraSources': clean,
+      'revision': (_settings['revision'] as int? ?? 0) + 1,
+    };
+    _commit(
+      _tickets,
+      settings: next,
+      audit: [
+        ..._audit,
+        {
+          'at': _now(),
+          'user': owner,
+          'action': 'Sumber kamera diperbarui',
+          'reference': '${clean.length} kamera',
+        },
+      ],
+    );
+    return {'sources': clean, 'revision': next['revision']};
   }
 
   Json _public(Json ticket, {bool receipt = false}) => {
@@ -2122,6 +2247,8 @@ class TicketStore {
       return (first, last);
     }
     final start = switch (period) {
+      '7days' => today.subtract(const Duration(days: 6)),
+      '30days' => today.subtract(const Duration(days: 29)),
       'week' => today.subtract(Duration(days: today.weekday - 1)),
       'month' => DateTime.utc(now.year, now.month),
       'year' => DateTime.utc(now.year),
@@ -2391,9 +2518,19 @@ class TicketStore {
         'Format alarm kamera tidak valid.',
       );
     }
-    final source = deviceName is String && deviceName.trim().isNotEmpty
+    final cleanDeviceName = deviceName is String && deviceName.trim().isNotEmpty
         ? deviceName.trim().substring(0, min(deviceName.trim().length, 80))
-        : 'Kamera VIGI';
+        : null;
+    final cleanIp = ip is String && ip.length <= 45 ? ip : null;
+    final cleanMac = mac is String && mac.length <= 40 ? mac : null;
+    final source = cleanDeviceName ?? cleanIp ?? cleanMac;
+    if (source == null) {
+      throw const ApiError(
+        422,
+        'camera_identity_missing',
+        'Identitas sumber kamera tidak tersedia.',
+      );
+    }
     final receivedAt = _now();
     final next = [..._cameraAlerts];
     var inserted = 0;
@@ -2419,11 +2556,7 @@ class TicketStore {
         min(eventType.trim().length, 100),
       );
       final eventId =
-          '${mac is String
-              ? mac
-              : ip is String
-              ? ip
-              : source}|${parsedTime.toIso8601String()}|$cleanType|${raw['camera'] ?? ''}';
+          '${cleanMac ?? cleanIp ?? source}|${parsedTime.toIso8601String()}|$cleanType|${raw['camera'] ?? ''}';
       if (next.any((row) => row['id'] == eventId)) continue;
       final typeLower = cleanType.toLowerCase();
       final category = typeLower.contains('vehicle')
@@ -2439,11 +2572,13 @@ class TicketStore {
       next.add({
         'id': eventId,
         'source': source,
+        if (cleanDeviceName != null) 'deviceName': cleanDeviceName,
         'category': category,
         'eventType': cleanType,
         'occurredAt': parsedTime.toIso8601String(),
         'receivedAt': receivedAt,
-        if (ip is String && ip.length <= 45) 'deviceIp': ip,
+        if (cleanIp != null) 'deviceIp': cleanIp,
+        if (cleanMac != null) 'deviceMac': cleanMac,
         if (objectCount is int && objectCount >= 0 && objectCount <= 1000)
           'objectCount': objectCount,
         if (raw['direction'] is String)
@@ -2483,146 +2618,304 @@ class TicketStore {
     return local?.toUtc();
   }
 
-  Json cameraSummary(String period, {String? fromDate, String? toDate}) {
+  Json cameraSummary(
+    String period, {
+    String? fromDate,
+    String? toDate,
+    String? sourceFilter,
+  }) {
     final (start, today) = _window(period, fromDate, toDate);
     final from = start.subtract(const Duration(hours: 7));
     final until = today.add(const Duration(days: 1, hours: -7));
-    final groups = <(String, String, String), List<Json>>{};
-    for (final row in _camera) {
-      final key = (
-        row['source'] as String,
-        row['metric'] as String,
-        row['direction'] as String,
-      );
-      (groups[key] ??= []).add(row);
+    final cameraConfigs = ((_settings['cameraSources'] as List?) ?? const [])
+        .whereType<Json>()
+        .toList();
+    Json? configFor(Json row) {
+      final identity = _cameraIdentity(row).toLowerCase();
+      for (final config in cameraConfigs) {
+        final configured = config['source']?.toString().toLowerCase();
+        if (configured == identity ||
+            configured == row['deviceName']?.toString().toLowerCase() ||
+            configured == row['deviceIp']?.toString().toLowerCase() ||
+            configured == row['deviceMac']?.toString().toLowerCase()) {
+          return config;
+        }
+      }
+      return null;
     }
-    final alertGroups = <(String, String), List<Json>>{};
-    for (final row in _cameraAlerts) {
-      final occurredAt = DateTime.parse(row['occurredAt'] as String);
-      if (occurredAt.isBefore(from) || occurredAt.isAfter(until)) continue;
+
+    bool selected(Json row) =>
+        sourceFilter == null ||
+        sourceFilter.isEmpty ||
+        _cameraIdentity(row) == sourceFilter ||
+        configFor(row)?['source'] == sourceFilter;
+    String? metricFor(Json row) {
       final metric = switch (row['category']) {
         'Orang' => 'people',
         'Kendaraan' => 'vehicles',
         _ => null,
       };
-      if (metric == null) continue;
-      final key = (row['source'] as String, metric);
-      (alertGroups[key] ??= []).add(row);
+      if (metric == null) return null;
+      final configuredRole = configFor(row)?['role'];
+      if (configuredRole == null || configuredRole != metric) return null;
+      return metric;
+    }
+
+    String directionFor(Json row, Json? config) {
+      final raw = row['direction']?.toString().trim().toLowerCase();
+      if (raw == 'out' || raw == 'keluar' || raw == 'exit') return 'out';
+      if (raw == 'in' || raw == 'masuk' || raw == 'entry') return 'in';
+      return config?['direction'] as String? ?? 'in';
+    }
+
+    final alerts =
+        _cameraAlerts.where(selected).where((row) {
+          final at = DateTime.tryParse(row['occurredAt']?.toString() ?? '');
+          return at != null && !at.isBefore(from) && at.isBefore(until);
+        }).toList()..sort(
+          (a, b) => DateTime.parse(
+            b['occurredAt'] as String,
+          ).compareTo(DateTime.parse(a['occurredAt'] as String)),
+        );
+    final todayFrom = today.subtract(const Duration(hours: 7));
+    final todayUntil = today.add(const Duration(days: 1, hours: -7));
+    final todayAlerts = _cameraAlerts.where(selected).where((row) {
+      final at = DateTime.tryParse(row['occurredAt']?.toString() ?? '');
+      return at != null && !at.isBefore(todayFrom) && at.isBefore(todayUntil);
+    }).toList();
+
+    final cameraCards = <Json>[];
+    for (final config in cameraConfigs) {
+      final identity = config['source'] as String;
+      if (sourceFilter != null &&
+          sourceFilter.isNotEmpty &&
+          identity != sourceFilter) {
+        continue;
+      }
+      final belonging = _cameraAlerts
+          .where((row) => configFor(row) == config)
+          .toList();
+      final matchingToday = todayAlerts
+          .where(
+            (row) =>
+                configFor(row) == config && metricFor(row) == config['role'],
+          )
+          .toList();
+      final latest = belonging.isEmpty
+          ? null
+          : belonging.reduce(
+              (a, b) =>
+                  DateTime.parse(
+                    a['receivedAt'] as String,
+                  ).isAfter(DateTime.parse(b['receivedAt'] as String))
+                  ? a
+                  : b,
+            );
+      final nowLocal = DateTime.now().toUtc().add(const Duration(hours: 7));
+      final open = config['activeFrom'] as int? ?? 6;
+      final close = config['activeUntil'] as int? ?? 22;
+      final operating = open <= close
+          ? nowLocal.hour >= open && nowLocal.hour < close
+          : nowLocal.hour >= open || nowLocal.hour < close;
+      final latestReceived = latest == null
+          ? null
+          : DateTime.parse(latest['receivedAt'] as String);
+      final stale =
+          operating &&
+          (latestReceived == null ||
+              DateTime.now().toUtc().difference(latestReceived) >
+                  const Duration(minutes: 30));
+      cameraCards.add({
+        ...config,
+        'lastUpdate': latest?['receivedAt'],
+        'status': !operating
+            ? 'inactive'
+            : stale
+            ? 'stale'
+            : 'active',
+        'todayCount': matchingToday
+            .where((row) => directionFor(row, config) == 'in')
+            .length,
+      });
+    }
+
+    final selectedEvents = alerts
+        .where((row) => metricFor(row) != null)
+        .toList();
+    final peopleDetections = selectedEvents
+        .where(
+          (row) =>
+              metricFor(row) == 'people' &&
+              directionFor(row, configFor(row)) == 'in',
+        )
+        .length;
+    final vehicleDetections = selectedEvents
+        .where(
+          (row) =>
+              metricFor(row) == 'vehicles' &&
+              directionFor(row, configFor(row)) == 'in',
+        )
+        .length;
+    final paid = _tickets.where((row) {
+      final at = DateTime.tryParse(
+        (row['paidAt'] ?? row['createdAt'])?.toString() ?? '',
+      );
+      return at != null &&
+          !at.isBefore(from) &&
+          at.isBefore(until) &&
+          _payStatus(row) == 'paid';
+    }).toList();
+    final peopleSold = paid
+        .where((row) => row['category'] == null)
+        .fold<int>(0, (total, row) => total + (row['quantity'] as int? ?? 0));
+    final parkingSold = paid
+        .where((row) => row['category'] != null)
+        .fold<int>(0, (total, row) => total + (row['quantity'] as int? ?? 0));
+    final admissionIncome = paid
+        .where((row) => row['category'] == null)
+        .fold<int>(0, (total, row) => total + (row['total'] as int? ?? 0));
+    final parkingIncome = paid
+        .where((row) => row['category'] != null)
+        .fold<int>(0, (total, row) => total + (row['total'] as int? ?? 0));
+
+    final bucketCount = period == 'today'
+        ? 24
+        : today.difference(start).inDays + 1;
+    final trend = <Json>[];
+    for (var index = 0; index < bucketCount; index++) {
+      final localDay = start.add(Duration(days: period == 'today' ? 0 : index));
+      final hour = period == 'today' ? index : null;
+      final label = hour != null
+          ? '${hour.toString().padLeft(2, '0')}:00'
+          : localDay.toIso8601String().substring(0, 10);
+      bool inBucket(dynamic raw) {
+        if (raw is! String) return false;
+        final local = DateTime.parse(raw).toUtc().add(const Duration(hours: 7));
+        if (hour != null) {
+          return local.year == today.year &&
+              local.month == today.month &&
+              local.day == today.day &&
+              local.hour == hour;
+        }
+        return local.year == localDay.year &&
+            local.month == localDay.month &&
+            local.day == localDay.day;
+      }
+
+      final dayAlerts = selectedEvents
+          .where((row) => inBucket(row['occurredAt']))
+          .toList();
+      final dayPaid = paid
+          .where((row) => inBucket(row['paidAt'] ?? row['createdAt']))
+          .toList();
+      trend.add({
+        'label': label,
+        'people': dayAlerts
+            .where(
+              (row) =>
+                  metricFor(row) == 'people' &&
+                  directionFor(row, configFor(row)) == 'in',
+            )
+            .length,
+        'vehicles': dayAlerts
+            .where(
+              (row) =>
+                  metricFor(row) == 'vehicles' &&
+                  directionFor(row, configFor(row)) == 'in',
+            )
+            .length,
+        'tickets': dayPaid
+            .where((row) => row['category'] == null)
+            .fold<int>(0, (sum, row) => sum + (row['quantity'] as int? ?? 0)),
+        'parking': dayPaid
+            .where((row) => row['category'] != null)
+            .fold<int>(0, (sum, row) => sum + (row['quantity'] as int? ?? 0)),
+        'income': dayPaid.fold<int>(
+          0,
+          (sum, row) => sum + (row['total'] as int? ?? 0),
+        ),
+      });
+    }
+    final todayTrend = trend.where((row) => period == 'today').toList();
+    final busiest =
+        todayTrend.every(
+          (row) => (row['people'] as int) + (row['vehicles'] as int) == 0,
+        )
+        ? null
+        : todayTrend.fold<Json?>(
+            null,
+            (best, row) =>
+                best == null ||
+                    (row['people'] as int) + (row['vehicles'] as int) >
+                        (best['people'] as int) + (best['vehicles'] as int)
+                ? row
+                : best,
+          );
+    final sourceGroups = <(String, String, String), List<Json>>{};
+    for (final row in selectedEvents) {
+      final metric = metricFor(row)!;
+      final key = (
+        _cameraIdentity(row),
+        metric,
+        directionFor(row, configFor(row)),
+      );
+      (sourceGroups[key] ??= []).add(row);
     }
     return {
       'from': start.toIso8601String().substring(0, 10),
       'to': today.toIso8601String().substring(0, 10),
       'sources': [
-        for (final entry in alertGroups.entries)
-          _cameraAlertGroup(entry.key.$1, entry.key.$2, entry.value, period),
-        for (final rows in groups.values)
-          _cameraGroup(rows, from, until, period),
+        for (final entry in sourceGroups.entries)
+          {
+            'source': entry.key.$1,
+            'name': configFor(entry.value.first)?['name'] ?? entry.key.$1,
+            'location': configFor(entry.value.first)?['location'] ?? '',
+            'role': entry.key.$2,
+            'metric': entry.key.$2,
+            'direction': entry.key.$3,
+            'total': entry.value.length,
+            'lastCountedAt': entry.value
+                .map((row) => row['occurredAt'] as String)
+                .reduce(
+                  (a, b) =>
+                      DateTime.parse(a).isAfter(DateTime.parse(b)) ? a : b,
+                ),
+            'receivedAt': entry.value
+                .map((row) => row['receivedAt'] as String)
+                .reduce(
+                  (a, b) =>
+                      DateTime.parse(a).isAfter(DateTime.parse(b)) ? a : b,
+                ),
+          },
       ],
+      'cameras': cameraCards,
       'alerts': [
-        for (final row in _cameraAlerts.reversed)
-          if (!DateTime.parse(row['occurredAt'] as String).isBefore(from) &&
-              !DateTime.parse(row['occurredAt'] as String).isAfter(until))
-            row,
-      ].take(100).toList(),
-    };
-  }
-
-  Json _cameraAlertGroup(
-    String source,
-    String metric,
-    List<Json> rows,
-    String period,
-  ) {
-    final ordered = [...rows]
-      ..sort(
-        (a, b) => DateTime.parse(
-          b['occurredAt'] as String,
-        ).compareTo(DateTime.parse(a['occurredAt'] as String)),
-      );
-    final latest = ordered.first;
-    final stale =
-        period == 'today' &&
-        DateTime.now().toUtc().difference(
-              DateTime.parse(latest['receivedAt'] as String),
-            ) >
-            const Duration(minutes: 30);
-    return {
-      'source': source,
-      'metric': metric,
-      'direction': 'in',
-      'lastCountedAt': latest['occurredAt'],
-      'receivedAt': latest['receivedAt'],
-      'stale': stale,
-      'status': stale
-          ? 'stale'
-          : period == 'today'
-          ? 'active'
-          : 'historical',
-      'total': ordered.length,
-      'intervals': ordered
-          .take(50)
-          .map(
-            (row) => {
-              'start': row['occurredAt'],
-              'end': row['occurredAt'],
-              'count': 1,
-            },
-          )
-          .toList(),
-    };
-  }
-
-  Json _cameraGroup(
-    List<Json> rows,
-    DateTime from,
-    DateTime until,
-    String period,
-  ) {
-    final ordered = [...rows]
-      ..sort(
-        (a, b) => DateTime.parse(
-          b['end'] as String,
-        ).compareTo(DateTime.parse(a['end'] as String)),
-      );
-    final latest = ordered.first;
-    final selected = ordered
-        .where(
-          (row) =>
-              !DateTime.parse(row['start'] as String).isBefore(from) &&
-              !DateTime.parse(row['end'] as String).isAfter(until),
-        )
-        .toList();
-    final stale =
-        period == 'today' &&
-        DateTime.now().toUtc().difference(
-              DateTime.parse(latest['end'] as String),
-            ) >
-            const Duration(minutes: 30);
-    return {
-      'source': latest['source'],
-      'metric': latest['metric'],
-      'direction': latest['direction'],
-      'lastCountedAt': latest['end'],
-      'receivedAt': latest['receivedAt'],
-      'stale': stale,
-      'status': stale
-          ? 'stale'
-          : period == 'today'
-          ? 'active'
-          : 'historical',
-      'total': selected.isEmpty
-          ? null
-          : selected.fold<int>(0, (n, row) => n + (row['count'] as int)),
-      'intervals': selected
-          .take(50)
-          .map(
-            (row) => {
-              'start': row['start'],
-              'end': row['end'],
-              'count': row['count'],
-            },
-          )
-          .toList(),
+        for (final row in alerts.take(100))
+          {
+            ...row,
+            'cameraName': configFor(row)?['name'] ?? _cameraIdentity(row),
+            'role': configFor(row)?['role'],
+          },
+      ],
+      'totals': {
+        'people': peopleDetections,
+        'vehicles': vehicleDetections,
+        'tickets': peopleSold,
+        'parkingTickets': parkingSold,
+        'admissionIncome': admissionIncome,
+        'parkingIncome': parkingIncome,
+        'income': admissionIncome + parkingIncome,
+      },
+      'comparison': {
+        'peopleDifference': peopleDetections - peopleSold,
+        'peopleRatio': peopleSold == 0 ? null : peopleDetections / peopleSold,
+        'vehicleDifference': vehicleDetections - parkingSold,
+        'vehicleRatio': parkingSold == 0
+            ? null
+            : vehicleDetections / parkingSold,
+      },
+      'trend': trend,
+      'busiest': busiest,
     };
   }
 

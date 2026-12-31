@@ -1721,12 +1721,92 @@ class CameraOverview extends StatefulWidget {
 }
 
 class _CameraOverviewState extends State<CameraOverview> {
-  late String period = widget.initialPeriod;
-  late Future<Json> counts = widget.api.camera(period);
-  void change(String value) => setState(() {
-    period = value;
-    counts = widget.api.camera(period);
-  });
+  late String period = switch (widget.initialPeriod) {
+    'week' => '7days',
+    'month' => '30days',
+    _ => widget.initialPeriod,
+  };
+  String? sourceFilter;
+  Json? data;
+  bool loading = true;
+  bool refreshing = false;
+  String? error;
+  Timer? refreshTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    refresh();
+    refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (mounted && !refreshing) refresh(background: true);
+    });
+  }
+
+  Future<void> refresh({bool background = false}) async {
+    if (refreshing) return;
+    refreshing = true;
+    if (!background && mounted) {
+      setState(() {
+        loading = data == null;
+        error = null;
+      });
+    }
+    try {
+      final result = await widget.api.camera(period, source: sourceFilter);
+      if (mounted) {
+        setState(() {
+          data = result;
+          error = null;
+          loading = false;
+        });
+      }
+    } on Failure catch (e) {
+      if (mounted) {
+        setState(() {
+          error = e.message;
+          loading = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          error = 'Data CCTV gagal dimuat.';
+          loading = false;
+        });
+      }
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  Future<void> chooseDates() async {
+    final today = DateTime.now();
+    final range = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(today.year - 1),
+      lastDate: today,
+      initialDateRange: period.startsWith('custom/')
+          ? DateTimeRange(
+              start: DateTime.parse(period.split('/')[1]),
+              end: DateTime.parse(period.split('/')[2]),
+            )
+          : DateTimeRange(
+              start: today.subtract(const Duration(days: 6)),
+              end: today,
+            ),
+    );
+    if (range == null) return;
+    String iso(DateTime value) =>
+        '${value.year.toString().padLeft(4, '0')}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')}';
+    setState(() => period = 'custom/${iso(range.start)}/${iso(range.end)}');
+    refresh();
+  }
+
+  @override
+  void dispose() {
+    refreshTimer?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -1735,159 +1815,1067 @@ class _CameraOverviewState extends State<CameraOverview> {
       subtitle: 'Monitoring',
       onBack: () => Navigator.pop(context),
       children: [
-        Row(
+        Wrap(
+          spacing: 7,
+          runSpacing: 7,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Expanded(child: PeriodBar(period, change)),
-            const SizedBox(width: 8),
+            for (final item in const [
+              ('today', 'Hari ini'),
+              ('7days', '7 hari'),
+              ('30days', '30 hari'),
+            ])
+              ChoiceChip(
+                label: Text(item.$2),
+                selected: period == item.$1,
+                onSelected: (_) {
+                  setState(() => period = item.$1);
+                  refresh();
+                },
+              ),
+            OutlinedButton.icon(
+              onPressed: chooseDates,
+              icon: const Icon(Icons.date_range_rounded, size: 18),
+              label: Text(period.startsWith('custom/') ? 'Rentang' : 'Tanggal'),
+            ),
             IconButton.filledTonal(
-              onPressed: () => change(period),
-              tooltip: 'Muat ulang',
+              onPressed: () => refresh(),
+              tooltip: 'Perbarui',
               icon: const Icon(Icons.refresh_rounded),
             ),
           ],
         ),
-        queryBody(
-          future: counts,
-          retry: () => change(period),
-          data: (data) {
-            final sources = (data['sources'] as List).cast<Json>();
-            final alerts = (data['alerts'] as List? ?? const []).cast<Json>();
-            final streams = (data['streams'] as List? ?? const []).cast<Json>();
-            final configured = data['integration']?['configured'] == true;
-            final grouped = <String, List<Json>>{};
-            for (final source in sources) {
-              grouped
-                  .putIfAbsent(source['source'] as String, () => [])
-                  .add(source);
-            }
-            int? count(String metric) {
-              final rows = sources
-                  .where(
-                    (row) =>
-                        row['metric'] == metric && row['direction'] == 'in',
-                  )
-                  .toList();
-              if (rows.isEmpty || rows.any((row) => row['total'] is! int)) {
-                return null;
-              }
-              return rows.fold<int>(
-                0,
-                (sum, row) => sum + (row['total'] as int),
-              );
-            }
-
-            final stale = sources.any((source) => source['stale'] == true);
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+        if (loading && data == null)
+          const Padding(
+            padding: EdgeInsets.all(30),
+            child: Center(child: CircularProgressIndicator()),
+          ),
+        if (error != null && data == null)
+          Panel(
+            child: Column(
               children: [
-                title('Kamera live'),
-                for (final stream in streams) ...[
-                  _CameraStreamCard(
-                    name: stream['name'] as String? ?? 'Kamera',
-                    url: stream['url'] as String?,
-                  ),
-                  const SizedBox(height: 10),
-                ],
-                _CameraStatusCard(
-                  configured: configured,
-                  hasSources: sources.isNotEmpty,
-                  stale: stale,
+                Text(error!, style: const TextStyle(color: muted)),
+                TextButton(
+                  onPressed: () => refresh(),
+                  child: const Text('Coba lagi'),
                 ),
-                if (alerts.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  title('Aktivitas terbaru'),
-                  Panel(
-                    child: Column(
-                      children: [
-                        for (final alert in alerts.take(12)) ...[
-                          if (alerts.indexOf(alert) > 0)
-                            const Divider(height: 16),
-                          Row(
-                            children: [
-                              Icon(
-                                alert['category'] == 'Orang'
-                                    ? Icons.person_outline_rounded
-                                    : alert['category'] == 'Kendaraan'
-                                    ? Icons.directions_car_outlined
-                                    : Icons.sensors_outlined,
-                                color: emerald,
-                                size: 20,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      '${alert['category'] ?? 'Deteksi'} · ${alert['source'] ?? 'Kamera'}',
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                    Text(
-                                      '${alert['eventType'] ?? ''}${alert['objectCount'] is int ? ' · ${alert['objectCount']} objek' : ''}',
-                                      style: const TextStyle(
-                                        color: muted,
-                                        fontSize: 12,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                _cameraAlertTime(alert['occurredAt']),
-                                style: const TextStyle(
-                                  color: muted,
-                                  fontSize: 11,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
+              ],
+            ),
+          ),
+        if (data != null) _buildData(data!),
+      ],
+    ),
+  );
+
+  Widget _buildData(Json value) {
+    final totals = (value['totals'] as Json?) ?? const <String, dynamic>{};
+    final cameras = (value['cameras'] as List? ?? const []).cast<Json>();
+    final alerts = (value['alerts'] as List? ?? const []).cast<Json>();
+    final streams = (value['streams'] as List? ?? const []).cast<Json>();
+    final trend = (value['trend'] as List? ?? const []).cast<Json>();
+    final comparison =
+        (value['comparison'] as Json?) ?? const <String, dynamic>{};
+    final choices = cameras;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (choices.isNotEmpty)
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  key: ValueKey(sourceFilter ?? ''),
+                  initialValue: sourceFilter ?? '',
+                  decoration: const InputDecoration(
+                    labelText: 'Kamera',
+                    isDense: true,
                   ),
-                ],
-                if (configured && sources.isNotEmpty) ...[
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _CameraCountCard(
-                          icon: Icons.people_outline_rounded,
-                          label: 'Orang masuk',
-                          value: count('people')?.toString() ?? '—',
+                  items: [
+                    const DropdownMenuItem(
+                      value: '',
+                      child: Text('Semua kamera'),
+                    ),
+                    for (final camera in choices)
+                      DropdownMenuItem(
+                        value: camera['source'] as String,
+                        child: Text(
+                          camera['name'] as String,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _CameraCountCard(
-                          icon: Icons.directions_car_outlined,
-                          label: 'Kendaraan masuk',
-                          value: count('vehicles')?.toString() ?? '—',
-                        ),
-                      ),
-                    ],
-                  ),
-                  const Padding(
-                    padding: EdgeInsets.only(top: 6, bottom: 10),
-                    child: Text(
-                      'Lintasan, bukan pengunjung unik.',
-                      style: TextStyle(color: muted, fontSize: 12),
-                    ),
-                  ),
-                  title('Sumber'),
-                  for (final entry in grouped.entries) ...[
-                    _CameraSourceCard(name: entry.key, rows: entry.value),
-                    const SizedBox(height: 10),
                   ],
-                ],
+                  onChanged: (next) {
+                    setState(() => sourceFilter = next == '' ? null : next);
+                    refresh();
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              IconButton.filledTonal(
+                onPressed: manageCameras,
+                tooltip: 'Atur kamera',
+                icon: const Icon(Icons.tune_rounded),
+              ),
+            ],
+          )
+        else
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: manageCameras,
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('Atur kamera'),
+            ),
+          ),
+        const SizedBox(height: 12),
+        title(period == 'today' ? 'Ringkasan hari ini' : 'Ringkasan periode'),
+        const SizedBox(height: 12),
+        LayoutBuilder(
+          builder: (context, box) {
+            final columns = box.maxWidth < 390
+                ? 2
+                : box.maxWidth < 700
+                ? 3
+                : 5;
+            const gap = 8.0;
+            final width = (box.maxWidth - (columns - 1) * gap) / columns;
+            final metrics = <(String, String, IconData)>[
+              (
+                'Orang terdeteksi',
+                '${totals['people'] ?? 0}',
+                Icons.people_outline_rounded,
+              ),
+              (
+                'Kendaraan terdeteksi',
+                '${totals['vehicles'] ?? 0}',
+                Icons.directions_car_outlined,
+              ),
+              (
+                'Tiket masuk lunas',
+                '${totals['tickets'] ?? 0}',
+                Icons.confirmation_number_outlined,
+              ),
+              (
+                'Parkir lunas',
+                '${totals['parkingTickets'] ?? 0}',
+                Icons.local_parking_rounded,
+              ),
+              (
+                'Pendapatan',
+                'Rp${groupThousands('${totals['income'] ?? 0}')}',
+                Icons.payments_outlined,
+              ),
+            ];
+            return Wrap(
+              spacing: gap,
+              runSpacing: gap,
+              children: [
+                for (final metric in metrics)
+                  SizedBox(
+                    width: width,
+                    child: _CameraMetricTile(
+                      label: metric.$1,
+                      value: metric.$2,
+                      icon: metric.$3,
+                    ),
+                  ),
               ],
             );
           },
         ),
+        const Padding(
+          padding: EdgeInsets.only(top: 7, bottom: 4),
+          child: Text(
+            'Deteksi adalah perkiraan lintasan, bukan pengunjung unik.',
+            style: TextStyle(color: muted, fontSize: 12),
+          ),
+        ),
+        const SizedBox(height: 12),
+        title(period == 'today' ? 'Deteksi per jam' : 'Tren periode'),
+        _CameraBiChart(data: trend, hourly: period == 'today'),
+        if (value['busiest'] is Json && period == 'today')
+          Padding(
+            padding: const EdgeInsets.only(top: 5),
+            child: Text(
+              'Jam tersibuk ${value['busiest']['label']}',
+              style: const TextStyle(color: muted, fontSize: 12),
+            ),
+          ),
+        const SizedBox(height: 12),
+        title('Aktivitas terbaru'),
+        if (alerts.isEmpty)
+          const Panel(
+            child: Text(
+              'Belum ada aktivitas pada periode ini.',
+              style: TextStyle(color: muted),
+            ),
+          )
+        else
+          Panel(
+            child: Column(
+              children: [
+                for (var i = 0; i < alerts.length && i < 12; i++) ...[
+                  if (i > 0) const Divider(height: 16),
+                  Row(
+                    children: [
+                      Icon(
+                        alerts[i]['category'] == 'Orang'
+                            ? Icons.person_outline_rounded
+                            : alerts[i]['category'] == 'Kendaraan'
+                            ? Icons.directions_car_outlined
+                            : Icons.sensors_outlined,
+                        color: emerald,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${alerts[i]['category'] ?? 'Deteksi'} · ${alerts[i]['cameraName'] ?? alerts[i]['source'] ?? 'Kamera'}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Text(
+                              '${alerts[i]['eventType'] ?? ''}',
+                              style: const TextStyle(
+                                color: muted,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Text(
+                        _cameraAlertTime(alerts[i]['occurredAt']),
+                        style: const TextStyle(color: muted, fontSize: 11),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        if (period != 'today') ...[
+          const SizedBox(height: 8),
+          _CameraMiniTrend(
+            title: 'Tiket terjual',
+            data: trend,
+            firstKey: 'tickets',
+            secondKey: 'parking',
+            firstLabel: 'Masuk',
+            secondLabel: 'Parkir',
+            firstColor: const Color(0xff1686c9),
+            secondColor: const Color(0xff63a89a),
+          ),
+          const SizedBox(height: 8),
+          _CameraMiniTrend(
+            title: 'Pendapatan',
+            data: trend,
+            firstKey: 'income',
+            firstLabel: 'Rp',
+            firstColor: const Color(0xff1686c9),
+            currency: true,
+          ),
+        ],
+        const SizedBox(height: 16),
+        title('Deteksi dan tiket'),
+        _CameraComparison(
+          people: totals['people'] as int? ?? 0,
+          tickets: totals['tickets'] as int? ?? 0,
+          vehicles: totals['vehicles'] as int? ?? 0,
+          parking: totals['parkingTickets'] as int? ?? 0,
+          peopleDifference: comparison['peopleDifference'] as int? ?? 0,
+          vehicleDifference: comparison['vehicleDifference'] as int? ?? 0,
+          comparison: comparison,
+        ),
+        const SizedBox(height: 16),
+        title('Kamera'),
+        if (cameras.isEmpty)
+          const Panel(
+            child: Text(
+              'Belum ada kamera dipetakan. Atur identitas sumber dan perannya.',
+              style: TextStyle(color: muted),
+            ),
+          )
+        else
+          for (final camera in cameras) ...[
+            _CameraBiSource(camera: camera),
+            const SizedBox(height: 8),
+          ],
+        if (streams.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          title('Live'),
+          for (final stream in streams) ...[
+            _CameraStreamCard(
+              name: stream['name'] as String? ?? 'Kamera',
+              url: stream['url'] as String?,
+            ),
+            const SizedBox(height: 10),
+          ],
+        ],
+      ],
+    );
+  }
+
+  Future<void> manageCameras() async {
+    final changed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _CameraConfigDialog(widget.api),
+    );
+    if (changed == true) {
+      setState(() => sourceFilter = null);
+      refresh();
+    }
+  }
+}
+
+class _CameraMetricTile extends StatelessWidget {
+  const _CameraMetricTile({
+    required this.label,
+    required this.value,
+    required this.icon,
+  });
+  final String label, value;
+  final IconData icon;
+  @override
+  Widget build(BuildContext context) => Panel(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(icon, color: emerald, size: 19),
+        const SizedBox(height: 8),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            value,
+            style: const TextStyle(
+              fontSize: 23,
+              fontWeight: FontWeight.w800,
+              color: forest,
+            ),
+          ),
+        ),
+        const SizedBox(height: 3),
+        Text(
+          label,
+          style: const TextStyle(fontSize: 11, color: muted),
+          maxLines: 2,
+        ),
       ],
     ),
+  );
+}
+
+class _CameraBiChart extends StatelessWidget {
+  const _CameraBiChart({required this.data, required this.hourly});
+  final List<Json> data;
+  final bool hourly;
+
+  @override
+  Widget build(BuildContext context) {
+    var maxValue = 1;
+    for (final row in data) {
+      maxValue = maxValue > (row['people'] as int? ?? 0)
+          ? maxValue
+          : row['people'] as int? ?? 0;
+      maxValue = maxValue > (row['vehicles'] as int? ?? 0)
+          ? maxValue
+          : row['vehicles'] as int? ?? 0;
+    }
+    final empty = data.every(
+      (row) =>
+          (row['people'] as int? ?? 0) == 0 &&
+          (row['vehicles'] as int? ?? 0) == 0,
+    );
+    return Panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              _LegendDot(color: Color(0xff1686c9), label: 'Orang'),
+              SizedBox(width: 14),
+              _LegendDot(color: Color(0xff63a89a), label: 'Kendaraan'),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (empty)
+            const SizedBox(
+              height: 95,
+              child: Center(
+                child: Text(
+                  'Belum ada deteksi pada periode ini.',
+                  style: TextStyle(color: muted),
+                ),
+              ),
+            )
+          else
+            SizedBox(
+              height: 132,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    for (var i = 0; i < data.length; i++)
+                      SizedBox(
+                        width: hourly ? 27 : 38,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.bottomCenter,
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    _bar(
+                                      data[i]['people'] as int? ?? 0,
+                                      maxValue,
+                                      const Color(0xff1686c9),
+                                    ),
+                                    const SizedBox(width: 2),
+                                    _bar(
+                                      data[i]['vehicles'] as int? ?? 0,
+                                      maxValue,
+                                      const Color(0xff63a89a),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 5),
+                            Text(
+                              hourly
+                                  ? (i % 3 == 0
+                                        ? '${data[i]['label']}'.substring(0, 2)
+                                        : '')
+                                  : '${data[i]['label']}'.substring(8),
+                              style: const TextStyle(fontSize: 9, color: muted),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bar(int value, int max, Color color) => Container(
+    width: 7,
+    height: value == 0 ? 2 : 82 * value / max,
+    decoration: BoxDecoration(
+      color: color,
+      borderRadius: BorderRadius.circular(3),
+    ),
+  );
+}
+
+class _CameraMiniTrend extends StatelessWidget {
+  const _CameraMiniTrend({
+    required this.title,
+    required this.data,
+    required this.firstKey,
+    required this.firstLabel,
+    required this.firstColor,
+    this.secondKey,
+    this.secondLabel,
+    this.secondColor = const Color(0xff63a89a),
+    this.currency = false,
+  });
+  final String title, firstKey, firstLabel;
+  final String? secondKey, secondLabel;
+  final Color firstColor, secondColor;
+  final List<Json> data;
+  final bool currency;
+
+  @override
+  Widget build(BuildContext context) {
+    var maxValue = 1;
+    for (final row in data) {
+      final value = row[firstKey] as int? ?? 0;
+      if (value > maxValue) maxValue = value;
+      final other = row[secondKey] as int? ?? 0;
+      if (other > maxValue) maxValue = other;
+    }
+    final total = data.fold<int>(
+      0,
+      (sum, row) => sum + (row[firstKey] as int? ?? 0),
+    );
+    return Panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(child: titleWidget(title)),
+              Text(
+                currency ? 'Rp${groupThousands('$total')}' : '$total',
+                style: const TextStyle(fontWeight: FontWeight.w700, color: ink),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              _LegendDot(color: firstColor, label: firstLabel),
+              if (secondKey != null) ...[
+                const SizedBox(width: 12),
+                _LegendDot(color: secondColor, label: secondLabel ?? ''),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (data.every(
+            (row) =>
+                (row[firstKey] as int? ?? 0) == 0 &&
+                (row[secondKey] as int? ?? 0) == 0,
+          ))
+            const SizedBox(
+              height: 50,
+              child: Center(
+                child: Text('Belum ada data.', style: TextStyle(color: muted)),
+              ),
+            )
+          else
+            SizedBox(
+              height: 72,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    for (final row in data)
+                      SizedBox(
+                        width: 38,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.bottomCenter,
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    _miniBar(
+                                      row[firstKey] as int? ?? 0,
+                                      maxValue,
+                                      firstColor,
+                                    ),
+                                    if (secondKey != null) ...[
+                                      const SizedBox(width: 2),
+                                      _miniBar(
+                                        row[secondKey] as int? ?? 0,
+                                        maxValue,
+                                        secondColor,
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '${row['label']}'.substring(8),
+                              style: const TextStyle(fontSize: 9, color: muted),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _miniBar(int value, int max, Color color) => Container(
+    width: 7,
+    height: value == 0 ? 2 : 48 * value / max,
+    decoration: BoxDecoration(
+      color: color,
+      borderRadius: BorderRadius.circular(3),
+    ),
+  );
+}
+
+class _LegendDot extends StatelessWidget {
+  const _LegendDot({required this.color, required this.label});
+  final Color color;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Container(
+        width: 8,
+        height: 8,
+        decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+      ),
+      const SizedBox(width: 5),
+      Text(label, style: const TextStyle(color: muted, fontSize: 12)),
+    ],
+  );
+}
+
+class _CameraComparison extends StatelessWidget {
+  const _CameraComparison({
+    required this.people,
+    required this.tickets,
+    required this.vehicles,
+    required this.parking,
+    required this.peopleDifference,
+    required this.vehicleDifference,
+    required this.comparison,
+  });
+  final int people, tickets, vehicles, parking;
+  final int peopleDifference, vehicleDifference;
+  final Json comparison;
+  @override
+  Widget build(BuildContext context) => Panel(
+    child: Column(
+      children: [
+        _line(
+          'Orang · tiket masuk',
+          people,
+          tickets,
+          peopleDifference,
+          comparison['peopleRatio'],
+        ),
+        const Divider(height: 18),
+        _line(
+          'Kendaraan · tiket parkir',
+          vehicles,
+          parking,
+          vehicleDifference,
+          comparison['vehicleRatio'],
+        ),
+      ],
+    ),
+  );
+  Widget _line(
+    String label,
+    int detected,
+    int sold,
+    int difference,
+    Object? ratio,
+  ) => Row(
+    children: [
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              label,
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+            ),
+            Text(
+              'Deteksi $detected · terjual $sold · selisih ${difference > 0 ? '+' : ''}$difference',
+              style: const TextStyle(color: muted, fontSize: 12),
+            ),
+          ],
+        ),
+      ),
+      Text(
+        ratio is num ? '${(ratio * 100).toStringAsFixed(0)}%' : '—',
+        style: const TextStyle(fontWeight: FontWeight.w700, color: ink),
+      ),
+    ],
+  );
+}
+
+class _CameraBiSource extends StatelessWidget {
+  const _CameraBiSource({required this.camera});
+  final Json camera;
+  @override
+  Widget build(BuildContext context) {
+    final stale = camera['status'] == 'stale';
+    final inactive = camera['status'] == 'inactive';
+    final color = stale
+        ? amber
+        : inactive
+        ? muted
+        : emerald;
+    final role = camera['role'] == 'people' ? 'Manusia' : 'Kendaraan';
+    return Panel(
+      child: Row(
+        children: [
+          Icon(
+            camera['role'] == 'people'
+                ? Icons.person_outline_rounded
+                : Icons.directions_car_outlined,
+            color: emerald,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  camera['name'] as String? ?? 'Kamera',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                Text(
+                  '$role · ${camera['location'] ?? 'Lokasi belum diisi'}',
+                  style: const TextStyle(color: muted, fontSize: 12),
+                ),
+                Text(
+                  camera['lastUpdate'] == null
+                      ? 'Belum ada update'
+                      : 'Update ${_cameraAlertTime(camera['lastUpdate'])}',
+                  style: const TextStyle(color: muted, fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Text(
+                '${camera['todayCount'] ?? 0}',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 18,
+                ),
+              ),
+              Text(
+                stale
+                    ? 'Terlambat'
+                    : inactive
+                    ? 'Di luar jam'
+                    : 'Aktif',
+                style: TextStyle(
+                  color: color,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CameraDraft {
+  _CameraDraft(Json value)
+    : source = TextEditingController(text: value['source']?.toString() ?? ''),
+      name = TextEditingController(text: value['name']?.toString() ?? ''),
+      location = TextEditingController(
+        text: value['location']?.toString() ?? '',
+      ),
+      role = value['role'] == 'vehicles' ? 'vehicles' : 'people',
+      activeFrom = value['activeFrom'] as int? ?? 6,
+      activeUntil = value['activeUntil'] as int? ?? 22;
+  final TextEditingController source, name, location;
+  String role;
+  int activeFrom, activeUntil;
+  Json toJson() => {
+    'source': source.text.trim(),
+    'name': name.text.trim(),
+    'location': location.text.trim(),
+    'role': role,
+    'activeFrom': activeFrom,
+    'activeUntil': activeUntil,
+  };
+  void dispose() {
+    source.dispose();
+    name.dispose();
+    location.dispose();
+  }
+}
+
+class _CameraConfigDialog extends StatefulWidget {
+  const _CameraConfigDialog(this.api);
+  final Api api;
+  @override
+  State<_CameraConfigDialog> createState() => _CameraConfigDialogState();
+}
+
+class _CameraConfigDialogState extends State<_CameraConfigDialog> {
+  final List<_CameraDraft> drafts = [];
+  bool loading = true, busy = false;
+  String? error;
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    try {
+      final rows = await widget.api.cameraSources();
+      if (!mounted) return;
+      setState(() {
+        drafts.addAll(rows.map(_CameraDraft.new));
+        loading = false;
+      });
+    } on Failure catch (e) {
+      if (mounted) {
+        setState(() {
+          loading = false;
+          error = e.message;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          loading = false;
+          error = 'Pengaturan kamera gagal dimuat.';
+        });
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final draft in drafts) {
+      draft.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> save() async {
+    if (busy ||
+        drafts.any(
+          (d) =>
+              d.source.text.trim().isEmpty ||
+              d.name.text.trim().isEmpty ||
+              d.location.text.trim().isEmpty,
+        )) {
+      setState(() => error = 'Lengkapi identitas, nama, dan lokasi.');
+      return;
+    }
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      await widget.api.saveCameraSources(
+        drafts.map((d) => d.toJson()).toList(),
+      );
+      if (mounted) Navigator.pop(context, true);
+    } on Failure catch (e) {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          error = e.message;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          error = 'Pengaturan kamera gagal disimpan.';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Sumber kamera'),
+    content: SizedBox(
+      width: 520,
+      child: loading
+          ? const SizedBox(
+              height: 80,
+              child: Center(child: CircularProgressIndicator()),
+            )
+          : SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'Identitas harus sama dengan sumber event yang tampil di aktivitas terbaru.',
+                    style: TextStyle(color: muted, fontSize: 12),
+                  ),
+                  const SizedBox(height: 12),
+                  if (drafts.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.all(10),
+                      child: Text(
+                        'Belum ada kamera.',
+                        style: TextStyle(color: muted),
+                      ),
+                    ),
+                  for (var i = 0; i < drafts.length; i++) ...[
+                    if (i > 0) const Divider(height: 22),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Kamera ${i + 1}',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: busy
+                              ? null
+                              : () {
+                                  setState(() {
+                                    drafts.removeAt(i).dispose();
+                                  });
+                                },
+                          tooltip: 'Hapus',
+                          icon: const Icon(Icons.delete_outline_rounded),
+                        ),
+                      ],
+                    ),
+                    TextField(
+                      controller: drafts[i].source,
+                      decoration: const InputDecoration(
+                        labelText: 'Identitas sumber',
+                        hintText: 'Nama perangkat atau IP',
+                      ),
+                    ),
+                    TextField(
+                      controller: drafts[i].name,
+                      decoration: const InputDecoration(
+                        labelText: 'Nama kamera',
+                      ),
+                    ),
+                    TextField(
+                      controller: drafts[i].location,
+                      decoration: const InputDecoration(labelText: 'Lokasi'),
+                    ),
+                    DropdownButtonFormField<String>(
+                      initialValue: drafts[i].role,
+                      decoration: const InputDecoration(
+                        labelText: 'Peran deteksi',
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'people',
+                          child: Text('Manusia'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'vehicles',
+                          child: Text('Kendaraan'),
+                        ),
+                      ],
+                      onChanged: busy
+                          ? null
+                          : (next) {
+                              if (next != null) {
+                                setState(() => drafts[i].role = next);
+                              }
+                            },
+                    ),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: DropdownButtonFormField<int>(
+                            initialValue: drafts[i].activeFrom,
+                            decoration: const InputDecoration(
+                              labelText: 'Mulai pantau',
+                            ),
+                            items: [
+                              for (var hour = 0; hour < 24; hour++)
+                                DropdownMenuItem(
+                                  value: hour,
+                                  child: Text(
+                                    '${hour.toString().padLeft(2, '0')}:00',
+                                  ),
+                                ),
+                            ],
+                            onChanged: busy
+                                ? null
+                                : (next) {
+                                    if (next != null) {
+                                      setState(
+                                        () => drafts[i].activeFrom = next,
+                                      );
+                                    }
+                                  },
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: DropdownButtonFormField<int>(
+                            initialValue: drafts[i].activeUntil,
+                            decoration: const InputDecoration(
+                              labelText: 'Selesai pantau',
+                            ),
+                            items: [
+                              for (var hour = 1; hour <= 24; hour++)
+                                DropdownMenuItem(
+                                  value: hour,
+                                  child: Text(
+                                    '${hour.toString().padLeft(2, '0')}:00',
+                                  ),
+                                ),
+                            ],
+                            onChanged: busy
+                                ? null
+                                : (next) {
+                                    if (next != null) {
+                                      setState(
+                                        () => drafts[i].activeUntil = next,
+                                      );
+                                    }
+                                  },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: busy || drafts.length >= 16
+                          ? null
+                          : () => setState(
+                              () => drafts.add(_CameraDraft(const {})),
+                            ),
+                      icon: const Icon(Icons.add_rounded),
+                      label: const Text('Tambah kamera'),
+                    ),
+                  ),
+                  if (error != null)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        error!,
+                        style: const TextStyle(
+                          color: Color(0xffb3261e),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: busy ? null : () => Navigator.pop(context, false),
+        child: const Text('Batal'),
+      ),
+      FilledButton(
+        onPressed: loading || busy ? null : save,
+        child: busy
+            ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Text('Simpan'),
+      ),
+    ],
   );
 }
 
@@ -2117,221 +3105,6 @@ class _CameraStreamCardState extends State<_CameraStreamCard> {
     );
   }
 }
-
-class _CameraStatusCard extends StatelessWidget {
-  const _CameraStatusCard({
-    required this.configured,
-    required this.hasSources,
-    required this.stale,
-  });
-  final bool configured;
-  final bool hasSources;
-  final bool stale;
-
-  @override
-  Widget build(BuildContext context) {
-    final (label, detail, color, icon) = !configured
-        ? (
-            'Belum terhubung',
-            'Token kamera belum diatur.',
-            amber,
-            Icons.link_off_rounded,
-          )
-        : !hasSources
-        ? (
-            'Menunggu data',
-            'Belum ada kiriman kamera.',
-            muted,
-            Icons.sensors_rounded,
-          )
-        : stale
-        ? (
-            'Perlu diperiksa',
-            'Ada sumber yang terlambat.',
-            amber,
-            Icons.warning_amber_rounded,
-          )
-        : ('Aktif', 'Data kamera diterima.', emerald, Icons.sensors_rounded);
-    return Panel(
-      color: const Color(0xfff4f9fd),
-      outline: true,
-      child: Row(
-        children: [
-          Icon(icon, color: color, size: 23),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  label,
-                  style: TextStyle(color: color, fontWeight: FontWeight.w800),
-                ),
-                Text(
-                  detail,
-                  style: const TextStyle(color: muted, fontSize: 12),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _CameraCountCard extends StatelessWidget {
-  const _CameraCountCard({
-    required this.icon,
-    required this.label,
-    required this.value,
-  });
-  final IconData icon;
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) => Panel(
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Icon(icon, color: emerald, size: 20),
-        const SizedBox(height: 8),
-        Text(
-          value,
-          style: const TextStyle(
-            color: forest,
-            fontSize: 24,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-        Text(label, style: const TextStyle(color: muted, fontSize: 12)),
-      ],
-    ),
-  );
-}
-
-class _CameraSourceCard extends StatelessWidget {
-  const _CameraSourceCard({required this.name, required this.rows});
-  final String name;
-  final List<Json> rows;
-
-  @override
-  Widget build(BuildContext context) {
-    final intervals = <Json>[];
-    for (final row in rows) {
-      for (final interval in (row['intervals'] as List).cast<Json>()) {
-        intervals.add({
-          ...interval,
-          'metric': row['metric'],
-          'direction': row['direction'],
-        });
-      }
-    }
-    intervals.sort(
-      (a, b) => DateTime.parse(
-        b['end'] as String,
-      ).compareTo(DateTime.parse(a['end'] as String)),
-    );
-    final received =
-        rows
-            .where((row) => row['receivedAt'] is String)
-            .map((row) => row['receivedAt'] as String)
-            .toList()
-          ..sort((a, b) => DateTime.parse(b).compareTo(DateTime.parse(a)));
-    return Panel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          title(name),
-          for (var index = 0; index < rows.length; index++) ...[
-            if (index > 0) const Divider(height: 18),
-            _CameraSourceMetric(row: rows[index]),
-          ],
-          if (received.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Text(
-                'Update ${dateWib(received.first)}',
-                style: const TextStyle(color: muted, fontSize: 12),
-              ),
-            ),
-          ExpansionTile(
-            tilePadding: EdgeInsets.zero,
-            childrenPadding: EdgeInsets.zero,
-            title: Text('Interval (${intervals.length})'),
-            children: [
-              if (intervals.isEmpty) const Text('Belum ada interval.'),
-              for (final interval in intervals)
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    '${unitFor(interval)} ${interval['direction'] == 'in' ? 'masuk' : 'keluar'}',
-                  ),
-                  subtitle: Text(
-                    '${timeWib(interval['start'] as String)} – ${timeWib(interval['end'] as String)}',
-                  ),
-                  trailing: Text(
-                    '${interval['count']}',
-                    style: const TextStyle(fontWeight: FontWeight.w800),
-                  ),
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _CameraSourceMetric extends StatelessWidget {
-  const _CameraSourceMetric({required this.row});
-  final Json row;
-
-  @override
-  Widget build(BuildContext context) {
-    final stale = row['stale'] == true;
-    final status = row['status'] as String? ?? 'historical';
-    final label = status == 'active'
-        ? 'Terkini'
-        : stale
-        ? 'Lama'
-        : 'Riwayat';
-    final color = stale
-        ? amber
-        : status == 'active'
-        ? emerald
-        : muted;
-    return Row(
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '${unitFor(row)} ${row['direction'] == 'in' ? 'masuk' : 'keluar'}',
-                style: const TextStyle(fontWeight: FontWeight.w700),
-              ),
-              Text(label, style: TextStyle(color: color, fontSize: 12)),
-            ],
-          ),
-        ),
-        Text(
-          '${row['total'] ?? '—'}',
-          style: TextStyle(
-            color: color,
-            fontSize: 20,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-String unitFor(Json source) =>
-    source['metric'] == 'people' ? 'Orang' : 'Kendaraan';
 
 class ExportPage extends StatefulWidget {
   const ExportPage(this.report, {super.key});

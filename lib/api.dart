@@ -481,8 +481,24 @@ class Api {
   Future<Json> summary(String period, {Map<String, String>? filters}) async =>
       await _send('summary', query: {..._period(period), ...?filters}) as Json;
 
-  Future<Json> camera(String period) async =>
-      await _send('camera/summary', query: _period(period)) as Json;
+  Future<Json> camera(String period, {String? source}) async =>
+      await _send(
+            'camera/summary',
+            query: {
+              ..._period(period),
+              if (source != null && source.isNotEmpty) 'source': source,
+            },
+          )
+          as Json;
+
+  Future<List<Json>> cameraSources() async =>
+      ((await _send('camera/sources') as Json)['sources'] as List).cast<Json>();
+
+  Future<List<Json>> saveCameraSources(List<Json> sources) async =>
+      ((await _send('camera/sources', body: {'sources': sources})
+                  as Json)['sources']
+              as List)
+          .cast<Json>();
 
   Future<Json> currentShift() async => await _send('shifts/current') as Json;
 

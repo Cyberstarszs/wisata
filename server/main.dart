@@ -747,6 +747,14 @@ class Service {
       require('owner');
       return store.saveSettings(await _body(req), session.user);
     }
+    if (method == 'GET' && path == '/api/camera/sources') {
+      require('owner');
+      return {'sources': store.settings()['cameraSources'] ?? <Json>[]};
+    }
+    if (method == 'POST' && path == '/api/camera/sources') {
+      require('owner');
+      return store.saveCameraSources(await _body(req), session.user);
+    }
     if (method == 'GET' && path == '/api/settings/history') {
       require('owner');
       return store.tariffHistory();
@@ -1006,6 +1014,7 @@ class Service {
           query['period'] ?? 'today',
           fromDate: query['from'],
           toDate: query['to'],
+          sourceFilter: query['source'],
         ),
         'integration': {
           'configured': cameraToken != null && cameraToken!.length >= 24,

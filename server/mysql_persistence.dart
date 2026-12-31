@@ -15,6 +15,7 @@ String _mysqlText(Object? value) => switch (value) {
 String mysqlRecordKey(String type, Json row, int index) => switch (type) {
   'tickets' => row['number']?.toString() ?? '$index',
   'users' => row['user']?.toString() ?? '$index',
+  'cameraAlerts' => row['id']?.toString() ?? '$index',
   'corrections' || 'shifts' => row['id']?.toString() ?? '$index',
   _ => index.toString().padLeft(12, '0'),
 };
