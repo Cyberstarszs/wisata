@@ -1585,6 +1585,13 @@ class _AccountPageState extends State<AccountPage> {
           ),
         );
       }
+      try {
+        await api.logout();
+      } on Failure catch (_) {}
+      if (mounted) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        widget.onLogout();
+      }
     } on Failure catch (failure) {
       try {
         final latest = await api.currentShift();
