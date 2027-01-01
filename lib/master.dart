@@ -83,7 +83,8 @@ class _TransferAccountDialogState extends State<TransferAccountDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final valid = bank.text.trim().isNotEmpty &&
+    final valid =
+        bank.text.trim().isNotEmpty &&
         number.text.trim().isNotEmpty &&
         name.text.trim().isNotEmpty;
     return AlertDialog(
@@ -354,7 +355,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       children: [
                         title('Toleransi kas tutup shift'),
                         const Text(
-                          'Selisih di atas batas ditolak. Setelah 5 percobaan, Owner menerima peringatan dan dapat mengatur PIN persetujuan.',
+                          'Selisih di atas batas tetap dicatat dan muncul di notifikasi Owner untuk ditinjau.',
                           style: TextStyle(color: muted, fontSize: 13),
                         ),
                         const SizedBox(height: 10),
@@ -641,7 +642,9 @@ class _SettingsPageState extends State<SettingsPage> {
     );
     if (!mounted || result == null) return;
     setState(() {
-      final index = transferAccounts.indexWhere((row) => row['id'] == result['id']);
+      final index = transferAccounts.indexWhere(
+        (row) => row['id'] == result['id'],
+      );
       if (index < 0) {
         transferAccounts.add(result);
       } else {
@@ -751,7 +754,6 @@ class _SettingsPageState extends State<SettingsPage> {
       if (mounted) setState(() => busy = false);
     }
   }
-
 }
 
 class ConfigurationDialog extends StatefulWidget {

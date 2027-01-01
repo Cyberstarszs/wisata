@@ -62,6 +62,14 @@ class MainActivity : FlutterActivity() {
                             printReceipt(receipt, result)
                         }
                     }
+                    "printShiftSummary" -> {
+                        val report = call.arguments as? Map<*, *>
+                        if (report == null || report["id"] == null) {
+                            result.error("invalid_report", "Ringkasan shift tidak valid.", null)
+                        } else {
+                            printShiftSummary(report, result)
+                        }
+                    }
                     "printBitmap" -> {
                         val image = call.arguments as? ByteArray
                         if (image == null || image.isEmpty()) {
@@ -74,6 +82,60 @@ class MainActivity : FlutterActivity() {
                 }
             }
         bindPrinter()
+    }
+
+    private fun printShiftSummary(report: Map<*, *>, result: MethodChannel.Result) {
+        val service = printer
+        if (service == null) {
+            bindPrinter()
+            result.error(
+                "inner_printer_unavailable",
+                "InnerPrinter belum tersambung.",
+                null,
+            )
+            return
+        }
+        printerExecutor.execute {
+            try {
+                fun value(key: String): String = report[key]?.toString() ?: "—"
+                service.setAlignment(1)
+                service.setTextBold(true)
+                service.setTextSize(25f)
+                service.printText("LAPORAN SHIFT\n")
+                service.setTextBold(false)
+                service.setTextSize(18f)
+                service.printText("${value("station")} · ${value("cashier")}\n")
+                service.printText("${value("id")}\n")
+                service.printText("Buka ${value("openedAt")}\n")
+                service.printText("Tutup ${value("closedAt")}\n")
+                service.printText("--------------------------------\n")
+                service.printText("Kas awal       ${value("openingCash")}\n")
+                service.printText("Kas seharusnya ${value("expectedCash")}\n")
+                service.setTextBold(true)
+                service.printText("Kas dihitung   ${value("closingCash")}\n")
+                service.setTextBold(false)
+                service.printText("Selisih        ${value("variance")}\n")
+                service.printText("--------------------------------\n")
+                service.printText("Transaksi      ${value("sales")}\n")
+                service.printText("Jumlah tiket   ${value("tickets")}\n")
+                service.printText("Tunai          ${value("cashIncome")}\n")
+                service.printText("QRIS           ${value("qrisIncome")}\n")
+                service.printText("Transfer       ${value("transferIncome")}\n")
+                service.setTextBold(true)
+                service.printText("TOTAL          ${value("totalIncome")}\n")
+                service.setTextBold(false)
+                service.nextLine(3)
+                mainHandler.post { result.success(true) }
+            } catch (error: Exception) {
+                mainHandler.post {
+                    result.error(
+                        "inner_printer_failed",
+                        "Gagal mencetak ringkasan shift.",
+                        error.message,
+                    )
+                }
+            }
+        }
     }
 
     private fun printReceipt(receipt: Map<*, *>, result: MethodChannel.Result) {

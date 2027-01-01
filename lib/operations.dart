@@ -1472,19 +1472,30 @@ class _AccountPageState extends State<AccountPage> {
       return;
     }
     if (!mounted) return;
-    final result = await showDialog<(int, String?)>(
+    final closingCash = await showDialog<int>(
       context: context,
       builder: (_) => const ShiftCloseDialog(),
     );
-    if (result == null || !mounted) return;
+    if (closingCash == null || !mounted) return;
     setState(() {
       shiftBusy = true;
       shiftError = null;
     });
     try {
-      await api.closeShift(result.$1, requestId(), pin: result.$2);
-      final latest = await api.currentShift();
-      if (mounted) setState(() => shiftInfo = latest);
+      final report = await api.closeShift(closingCash, requestId());
+      if (mounted) setState(() => shiftInfo = {'shift': null});
+      final printed = await printShiftSummary(report);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              printed
+                  ? 'Shift ditutup. Ringkasan dicetak.'
+                  : 'Shift ditutup. Ringkasan ada di laporan shift.',
+            ),
+          ),
+        );
+      }
     } on Failure catch (failure) {
       try {
         final latest = await api.currentShift();
@@ -1496,6 +1507,18 @@ class _AccountPageState extends State<AccountPage> {
         // Keep the original shift error for the user.
       }
       if (mounted) setState(() => shiftError = failure.message);
+    } catch (_) {
+      // The close is already committed before printer output is attempted.
+      try {
+        final latest = await api.currentShift();
+        if (latest['shift'] == null && mounted) {
+          setState(() => shiftInfo = latest);
+        } else if (mounted) {
+          setState(() => shiftError = 'Ringkasan shift belum tercetak.');
+        }
+      } on Failure {
+        if (mounted) setState(() => shiftError = 'Periksa status shift.');
+      }
     } finally {
       if (mounted) setState(() => shiftBusy = false);
     }

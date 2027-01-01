@@ -37,6 +37,33 @@ Future<bool> _printWithInnerPrinter(pw.Document document) async {
   }
 }
 
+Future<bool> printShiftSummary(Json report) async {
+  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
+  String stamp(Object? value) => value is String ? timeWib(value) : '—';
+  try {
+    return await _innerPrinterChannel.invokeMethod<bool>('printShiftSummary', {
+          'id': report['id']?.toString() ?? '—',
+          'station': report['station']?.toString() ?? 'Loket',
+          'cashier': report['cashier']?.toString() ?? '—',
+          'openedAt': stamp(report['openedAt']),
+          'closedAt': stamp(report['closedAt']),
+          'openingCash': rupiah(report['openingCash'] as int? ?? 0),
+          'expectedCash': rupiah(report['expectedClosingCash'] as int? ?? 0),
+          'closingCash': rupiah(report['closingCash'] as int? ?? 0),
+          'variance': rupiah(report['closingVariance'] as int? ?? 0),
+          'sales': '${report['paidSales'] as int? ?? 0}',
+          'tickets': '${report['ticketCount'] as int? ?? 0}',
+          'cashIncome': rupiah(report['cashIncome'] as int? ?? 0),
+          'qrisIncome': rupiah(report['qrisIncome'] as int? ?? 0),
+          'transferIncome': rupiah(report['transferIncome'] as int? ?? 0),
+          'totalIncome': rupiah(report['totalIncome'] as int? ?? 0),
+        }) ==
+        true;
+  } on PlatformException {
+    return false;
+  }
+}
+
 Future<bool> _printNativeReceipt(
   Json order,
   List<Ticket> tickets, {
@@ -206,7 +233,7 @@ class SalesPage extends StatefulWidget {
 class _SalesPageState extends State<SalesPage> {
   final secure = SecureLocalStore();
   final people = TextEditingController(text: '1');
-  final openingCash = TextEditingController();
+  final openingCash = TextEditingController(text: '200.000');
   final cashReceived = TextEditingController();
   final transferReference = TextEditingController();
   late final storageKey =
@@ -671,7 +698,7 @@ class _SalesPageState extends State<SalesPage> {
       if (!mounted) return;
       setState(() {
         shiftInfo = {'shift': opened};
-        openingCash.clear();
+        openingCash.text = '200.000';
       });
       if (config != null) {
         await secure.write(
@@ -1861,13 +1888,10 @@ class ShiftCloseDialog extends StatefulWidget {
 
 class _ShiftCloseDialogState extends State<ShiftCloseDialog> {
   final cash = TextEditingController();
-  final pin = TextEditingController();
-  bool showPin = false;
 
   @override
   void dispose() {
     cash.dispose();
-    pin.dispose();
     super.dispose();
   }
 
@@ -1894,33 +1918,6 @@ class _ShiftCloseDialogState extends State<ShiftCloseDialog> {
               ),
               onChanged: (_) => setState(() {}),
             ),
-            const SizedBox(height: 4),
-            TextButton.icon(
-              onPressed: () => setState(() => showPin = !showPin),
-              icon: Icon(
-                showPin
-                    ? Icons.keyboard_arrow_up_rounded
-                    : Icons.lock_outline_rounded,
-                size: 18,
-              ),
-              label: Text(
-                showPin ? 'Sembunyikan PIN' : 'Punya PIN persetujuan Owner?',
-              ),
-            ),
-            if (showPin)
-              TextField(
-                controller: pin,
-                keyboardType: TextInputType.number,
-                obscureText: true,
-                maxLength: 6,
-                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                decoration: const InputDecoration(
-                  isDense: true,
-                  labelText: 'PIN Owner',
-                  counterText: '',
-                ),
-                onChanged: (_) => setState(() {}),
-              ),
           ],
         ),
       ),
@@ -1930,11 +1927,10 @@ class _ShiftCloseDialogState extends State<ShiftCloseDialog> {
           child: const Text('Batal'),
         ),
         FilledButton(
-          onPressed: amount != null && (!showPin || pin.text.length == 6)
-              ? () =>
-                    Navigator.pop(context, (amount, showPin ? pin.text : null))
-              : null,
-          child: const Text('Simpan tutup'),
+          onPressed: amount == null
+              ? null
+              : () => Navigator.pop(context, amount),
+          child: const Text('Tutup shift'),
         ),
       ],
     );

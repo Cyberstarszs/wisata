@@ -173,7 +173,6 @@ class Service {
       qrisIntegrationConfigured && store.settings()['qrisAutoEnabled'] == true;
   final _sessions = <String, ({String user, String role, DateTime expires})>{};
   final _attempts = <String, ({DateTime until, int count})>{};
-  final _shiftPinAttempts = <String, ({DateTime until, int count})>{};
   String _clientAddress(HttpRequest request, {String fallback = 'unknown'}) {
     final remote = request.connectionInfo?.remoteAddress;
     final forwarded = request.headers.value('CF-Connecting-IP')?.trim();
@@ -267,20 +266,6 @@ class Service {
       'salt': salt,
       'passwordHash': base64Url.encode(await _passwordBytes(password, salt)),
     };
-  }
-
-  Future<bool> _verifyShiftPin(String pin) async {
-    if (!RegExp(r'^\d{6}$').hasMatch(pin)) return false;
-    final saved = store.shiftPinDigest;
-    if (saved == null) return false;
-    final calculated = await _passwordBytes(pin, saved['salt'] as String);
-    final target = base64Url.decode(saved['passwordHash'] as String);
-    if (calculated.length != target.length) return false;
-    var mismatch = 0;
-    for (var i = 0; i < target.length; i++) {
-      mismatch |= calculated[i] ^ target[i];
-    }
-    return mismatch == 0;
   }
 
   String? _station(Json account) {
@@ -656,7 +641,6 @@ class Service {
       }
       return {
         ...settings,
-        'shiftPinConfigured': store.shiftPinConfigured,
         'qrisIntegrationConfigured': qrisIntegrationConfigured,
         'qrisStaticConfigured':
             qrisStatic != null && qrisStatic!.trim().isNotEmpty,
@@ -664,15 +648,6 @@ class Service {
         if (session.role == 'owner' || session.role == 'loket')
           'qrisStaticPayload': qrisStatic,
       };
-    }
-    if (method == 'POST' && path == '/api/shifts/pin') {
-      require('owner');
-      final input = await _body(req);
-      final pin = _text(input, 'pin', min: 6, max: 6);
-      if (!RegExp(r'^\d{6}$').hasMatch(pin)) {
-        throw const ApiError(422, 'invalid_pin', 'PIN harus 6 angka.');
-      }
-      return store.setShiftPin(await _digest(pin), session.user);
     }
     if (method == 'GET' && path == '/api/shifts/current') {
       require('loket');
@@ -693,58 +668,27 @@ class Service {
       require('loket');
       final input = await _body(req);
       final station = _station(account)!;
-      final shift = store.currentShift(station);
-      var ownerPinValid = false;
-      final pin = input['pin'];
-      if (shift != null &&
-          shift['cashier'] == session.user &&
-          (shift['closeFailedAttempts'] as int? ?? 0) >= 5 &&
-          pin != null &&
-          store.shiftPinConfigured) {
-        final address = _clientAddress(req, fallback: session.user);
-        final now = DateTime.now();
-        _shiftPinAttempts.removeWhere(
-          (_, attempt) => now.isAfter(attempt.until),
-        );
-        final attempt = _shiftPinAttempts[address];
-        if (attempt != null && attempt.count >= 8) {
-          throw const ApiError(
-            429,
-            'limited',
-            'Terlalu banyak percobaan PIN. Coba lagi satu menit.',
-          );
-        }
-        ownerPinValid = pin is String && await _verifyShiftPin(pin);
-        if (ownerPinValid) {
-          _shiftPinAttempts.remove(address);
-        } else {
-          _shiftPinAttempts[address] = (
-            count: (attempt?.count ?? 0) + 1,
-            until: attempt?.until ?? now.add(const Duration(minutes: 1)),
-          );
-          if (_shiftPinAttempts.length > 10000) {
-            _shiftPinAttempts.remove(_shiftPinAttempts.keys.first);
-          }
-        }
-      }
-      final closed = store.closeShift(
-        input,
-        session.user,
-        station,
-        ownerPinValid: ownerPinValid,
-      );
+      final closed = store.closeShift(input, session.user, station);
       return store.cashierShiftSummary(closed)!;
     }
     if (method == 'GET' && path == '/api/shifts/alerts') {
       require('owner');
-      final alerts = store.shiftAlerts();
-      if (req.uri.queryParameters['surface'] == 'dashboard' &&
-          store.shiftPinConfigured) {
-        return alerts
-            .where((row) => (row['closeFailedAttempts'] as int? ?? 0) < 5)
-            .toList();
+      return store.shiftAlerts();
+    }
+    if (method == 'GET' && path == '/api/shifts/reports') {
+      require('owner');
+      final from = req.uri.queryParameters['from'] ?? '';
+      final to = req.uri.queryParameters['to'] ?? '';
+      if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(from) ||
+          !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(to) ||
+          from.compareTo(to) > 0) {
+        throw const ApiError(
+          422,
+          'invalid_period',
+          'Periode laporan tidak valid.',
+        );
       }
-      return alerts;
+      return store.shiftReports(from, to);
     }
     if (method == 'POST' && path == '/api/settings') {
       require('owner');

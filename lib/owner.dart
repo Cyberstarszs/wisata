@@ -117,32 +117,6 @@ class _OwnerOverviewState extends State<OwnerOverview> {
   Json facets = const {'stations': <String>[], 'cashiers': <String>[]};
   late Future<(Json, Json, String, List<Json>)> result = load();
 
-  Future<void> configureShiftPin() async {
-    final pin = await showDialog<String>(
-      context: context,
-      builder: (_) => const _OwnerShiftPinDialog(),
-    );
-    if (pin == null) return;
-    try {
-      await widget.api.setShiftPin(pin);
-      if (!mounted) return;
-      setState(() => result = load());
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'PIN disimpan. Sampaikan langsung kepada petugas loket.',
-          ),
-        ),
-      );
-    } on Failure catch (failure) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(failure.message)));
-      }
-    }
-  }
-
   Future<(Json, Json, String, List<Json>)> load() async {
     final reportPeriod = widget.period;
     final responses = await Future.wait<dynamic>([
@@ -152,9 +126,14 @@ class _OwnerOverviewState extends State<OwnerOverview> {
       ),
       if (!widget.report) widget.api.camera(reportPeriod),
       if (!widget.report) widget.api.shiftAlerts(dashboard: true),
-      if (!widget.report) widget.api.settings(),
     ]);
     final data = responses[0] as Json;
+    if (widget.report) {
+      data['shiftReports'] = await widget.api.shiftReports(
+        data['from'] as String,
+        data['to'] as String,
+      );
+    }
     facets =
         (data['facets'] as Json?) ??
         const {'stations': <String>[], 'cashiers': <String>[]};
@@ -164,14 +143,7 @@ class _OwnerOverviewState extends State<OwnerOverview> {
     final rawAlerts = widget.report
         ? const <Json>[]
         : (responses[2] as List).cast<Json>();
-    final pinConfigured =
-        !widget.report && (responses[3] as Json)['shiftPinConfigured'] == true;
-    final alerts = pinConfigured
-        ? rawAlerts
-              .where((alert) => (alert['closeFailedAttempts'] as int? ?? 0) < 5)
-              .toList()
-        : rawAlerts;
-    return (data, cameras, DateTime.now().toUtc().toIso8601String(), alerts);
+    return (data, cameras, DateTime.now().toUtc().toIso8601String(), rawAlerts);
   }
 
   @override
@@ -297,6 +269,9 @@ class _OwnerOverviewState extends State<OwnerOverview> {
                 );
               }
               final trend = (data['trend'] as List).cast<Json>();
+              final shiftReports =
+                  (data['shiftReports'] as List? ?? const <Json>[])
+                      .cast<Json>();
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -338,6 +313,29 @@ class _OwnerOverviewState extends State<OwnerOverview> {
                     formatValue: (value) => '$value',
                     emptyText: 'Belum ada data.',
                     color: emerald,
+                  ),
+                  const SizedBox(height: 12),
+                  Panel(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        title('Shift ditutup'),
+                        if (shiftReports.isEmpty)
+                          const Text(
+                            'Belum ada shift ditutup di periode ini.',
+                            style: TextStyle(color: muted),
+                          )
+                        else
+                          for (
+                            var index = 0;
+                            index < shiftReports.length && index < 12;
+                            index++
+                          ) ...[
+                            if (index > 0) const Divider(height: 18),
+                            _ShiftReportRow(report: shiftReports[index]),
+                          ],
+                      ],
+                    ),
                   ),
                   const SizedBox(height: 12),
                   if (widget.report) ...[
@@ -488,14 +486,11 @@ class _OwnerOverviewState extends State<OwnerOverview> {
     String shiftAlertDetails(Json alert) {
       final opening = alert['openingVariance'] as int?;
       final closing = alert['closingVariance'] as int?;
-      final failedCloses = alert['closeFailedAttempts'] as int? ?? 0;
       final details = <String>[
         if (opening != null && opening != 0)
           'Buka ${rupiah(alert['openingCash'] as int)} / ${rupiah(alert['expectedOpeningCash'] as int)}',
         if (closing != null && closing != 0)
           'Tutup ${rupiah(alert['closingCash'] as int)} / ${rupiah(alert['expectedClosingCash'] as int)}',
-        if (failedCloses >= 5)
-          'Tutup ditolak $failedCloses kali · selisih terakhir ${rupiah(((alert['lastCloseVariance'] as int?) ?? 0).abs())}',
       ];
       return details.join(' · ');
     }
@@ -510,23 +505,13 @@ class _OwnerOverviewState extends State<OwnerOverview> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                title('Peringatan shift'),
+                title('Periksa kas shift'),
                 for (final alert in alerts.take(4))
                   metric(
                     '${alert['station']} · ${alert['cashier']}',
                     shiftAlertDetails(alert),
                     foreground: amber,
                   ),
-                if (alerts.any(
-                  (alert) => (alert['closeFailedAttempts'] as int? ?? 0) >= 5,
-                )) ...[
-                  const SizedBox(height: 8),
-                  ActionButton(
-                    'Atur PIN persetujuan Loket',
-                    configureShiftPin,
-                    secondary: true,
-                  ),
-                ],
               ],
             ),
           ),
@@ -704,6 +689,40 @@ class _OwnerOverviewState extends State<OwnerOverview> {
               ),
             ],
           ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ShiftReportRow extends StatelessWidget {
+  const _ShiftReportRow({required this.report});
+  final Json report;
+
+  @override
+  Widget build(BuildContext context) {
+    final variance = report['closingVariance'] as int? ?? 0;
+    final closedAt = report['closedAt'] as String?;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          '${report['id']} · ${report['station']}',
+          style: const TextStyle(fontWeight: FontWeight.w700, color: ink),
+        ),
+        Text(
+          '${report['cashier']} · ${closedAt == null ? '—' : timeWib(closedAt)}',
+          style: const TextStyle(color: muted, fontSize: 12),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 16,
+          runSpacing: 6,
+          children: [
+            Text('Kas ${rupiah(report['closingCash'] as int? ?? 0)}'),
+            Text('Selisih ${rupiah(variance)}'),
+            Text('Pendapatan ${rupiah(report['totalIncome'] as int? ?? 0)}'),
+          ],
         ),
       ],
     );
@@ -1732,6 +1751,7 @@ class _CameraOverviewState extends State<CameraOverview> {
   bool refreshing = false;
   String? error;
   Timer? refreshTimer;
+  String? dataSignature;
 
   @override
   void initState() {
@@ -1753,22 +1773,36 @@ class _CameraOverviewState extends State<CameraOverview> {
     }
     try {
       final result = await widget.api.camera(period, source: sourceFilter);
+      final signature = jsonEncode({
+        'from': result['from'],
+        'to': result['to'],
+        'sources': result['sources'],
+        'cameras': result['cameras'],
+        'alerts': result['alerts'],
+        'totals': result['totals'],
+        'comparison': result['comparison'],
+        'trend': result['trend'],
+        'busiest': result['busiest'],
+      });
       if (mounted) {
-        setState(() {
-          data = result;
-          error = null;
-          loading = false;
-        });
+        if (signature != dataSignature || loading || error != null) {
+          setState(() {
+            data = result;
+            dataSignature = signature;
+            error = null;
+            loading = false;
+          });
+        }
       }
     } on Failure catch (e) {
-      if (mounted) {
+      if (mounted && (error != e.message || loading)) {
         setState(() {
           error = e.message;
           loading = false;
         });
       }
     } catch (_) {
-      if (mounted) {
+      if (mounted && (error != 'Data CCTV gagal dimuat.' || loading)) {
         setState(() {
           error = 'Data CCTV gagal dimuat.';
           loading = false;
@@ -3492,80 +3526,9 @@ class _OwnerMenuEntry extends StatelessWidget {
   );
 }
 
-class _OwnerShiftPinDialog extends StatefulWidget {
-  const _OwnerShiftPinDialog();
-
-  @override
-  State<_OwnerShiftPinDialog> createState() => _OwnerShiftPinDialogState();
-}
-
-class _OwnerShiftPinDialogState extends State<_OwnerShiftPinDialog> {
-  final pin = TextEditingController();
-  final repeat = TextEditingController();
-
-  @override
-  void dispose() {
-    pin.dispose();
-    repeat.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final valid =
-        RegExp(r'^\d{6}$').hasMatch(pin.text) && repeat.text == pin.text;
-    return AlertDialog(
-      title: const Text('PIN persetujuan Loket'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Text(
-            'Petugas memasukkan PIN ini setelah selisih kas melewati toleransi.',
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: pin,
-            autofocus: true,
-            keyboardType: TextInputType.number,
-            obscureText: true,
-            maxLength: 6,
-            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-            decoration: const InputDecoration(labelText: 'PIN 6 angka'),
-            onChanged: (_) => setState(() {}),
-          ),
-          TextField(
-            controller: repeat,
-            keyboardType: TextInputType.number,
-            obscureText: true,
-            maxLength: 6,
-            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-            decoration: const InputDecoration(labelText: 'Ulangi PIN'),
-            onChanged: (_) => setState(() {}),
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Batal'),
-        ),
-        FilledButton(
-          onPressed: valid ? () => Navigator.pop(context, pin.text) : null,
-          child: const Text('Simpan PIN'),
-        ),
-      ],
-    );
-  }
-}
-
 class OwnerNotificationsButton extends StatefulWidget {
-  const OwnerNotificationsButton({
-    super.key,
-    required this.api,
-    this.onPinConfigured,
-  });
+  const OwnerNotificationsButton({super.key, required this.api});
   final Api api;
-  final VoidCallback? onPinConfigured;
 
   @override
   State<OwnerNotificationsButton> createState() =>
@@ -3595,22 +3558,23 @@ class _OwnerNotificationsButtonState extends State<OwnerNotificationsButton> {
   Future<void> refresh() async {
     try {
       final next = await widget.api.shiftAlerts();
-      if (mounted) setState(() => alerts = next);
+      if (mounted && jsonEncode(next) != jsonEncode(alerts)) {
+        setState(() => alerts = next);
+      }
     } on Failure {
       // Keep the last notification count while the local server reconnects.
     }
   }
 
   Future<void> openNotifications() async {
-    final pinConfigured = await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
         builder: (_) =>
             OwnerNotificationsPage(api: widget.api, initialAlerts: alerts),
       ),
     );
     if (!mounted) return;
     refresh();
-    if (pinConfigured == true) widget.onPinConfigured?.call();
   }
 
   @override
@@ -3669,42 +3633,12 @@ class _OwnerNotificationsPageState extends State<OwnerNotificationsPage> {
     }
   }
 
-  Future<void> configurePin() async {
-    final pin = await showDialog<String>(
-      context: context,
-      builder: (_) => const _OwnerShiftPinDialog(),
-    );
-    if (pin == null || !mounted) return;
-    try {
-      await widget.api.setShiftPin(pin);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('PIN persetujuan disimpan.')),
-        );
-        Navigator.of(context).pop(true);
-      }
-    } on Failure catch (failure) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(failure.message)));
-      }
-    }
-  }
-
   String _title(Json alert) {
-    final failed = alert['closeFailedAttempts'] as int? ?? 0;
-    if (failed >= 5) return 'Tutup shift perlu persetujuan';
     if (alert['closingVariance'] is int) return 'Selisih tutup shift';
     return 'Selisih buka shift';
   }
 
   String _details(Json alert) {
-    final failed = alert['closeFailedAttempts'] as int? ?? 0;
-    if (failed >= 5) {
-      final variance = ((alert['lastCloseVariance'] as int?) ?? 0).abs();
-      return '$failed kali ditolak · selisih terakhir ${rupiah(variance)}';
-    }
     final variance =
         ((alert['closingVariance'] ?? alert['openingVariance']) as int? ?? 0)
             .abs();
@@ -3713,9 +3647,6 @@ class _OwnerNotificationsPageState extends State<OwnerNotificationsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final needsPin = alerts.any(
-      (alert) => (alert['closeFailedAttempts'] as int? ?? 0) >= 5,
-    );
     return Scaffold(
       backgroundColor: canvas,
       appBar: AppBar(
@@ -3790,21 +3721,13 @@ class _OwnerNotificationsPageState extends State<OwnerNotificationsPage> {
                           Padding(
                             padding: const EdgeInsets.only(bottom: 10),
                             child: Panel(
-                              color:
-                                  (alert['closeFailedAttempts'] as int? ?? 0) >=
-                                      5
-                                  ? const Color(0xfffff7e8)
-                                  : Colors.white,
+                              color: Colors.white,
                               outline: true,
                               child: Row(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Icon(
-                                    (alert['closeFailedAttempts'] as int? ??
-                                                0) >=
-                                            5
-                                        ? Icons.warning_amber_rounded
-                                        : Icons.info_outline_rounded,
+                                  const Icon(
+                                    Icons.info_outline_rounded,
                                     color: amber,
                                     size: 21,
                                   ),
@@ -3828,12 +3751,13 @@ class _OwnerNotificationsPageState extends State<OwnerNotificationsPage> {
                                         ),
                                         const SizedBox(height: 4),
                                         Text(_details(alert)),
-                                        if (alert['lastCloseAttemptAt']
-                                            is String) ...[
+                                        if (alert['closedAt'] is String ||
+                                            alert['openedAt'] is String) ...[
                                           const SizedBox(height: 3),
                                           Text(
                                             timeWib(
-                                              alert['lastCloseAttemptAt']
+                                              (alert['closedAt'] ??
+                                                      alert['openedAt'])
                                                   as String,
                                             ),
                                             style: const TextStyle(
@@ -3849,14 +3773,6 @@ class _OwnerNotificationsPageState extends State<OwnerNotificationsPage> {
                               ),
                             ),
                           ),
-                        if (needsPin) ...[
-                          const SizedBox(height: 4),
-                          FilledButton.tonalIcon(
-                            onPressed: configurePin,
-                            icon: const Icon(Icons.lock_outline_rounded),
-                            label: const Text('Atur PIN persetujuan'),
-                          ),
-                        ],
                       ],
                     ],
                   ),

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,22 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 typedef Json = Map<String, dynamic>;
+
+Future<List<int>> _deriveOfflinePasswordBytes(
+  String password,
+  String salt,
+) async {
+  final key =
+      await Pbkdf2(
+        macAlgorithm: Hmac.sha256(),
+        iterations: 600000,
+        bits: 256,
+      ).deriveKey(
+        secretKey: SecretKey(utf8.encode(password)),
+        nonce: base64Url.decode(salt),
+      );
+  return key.extractBytes();
+}
 
 /// Stores account verifiers, private API cache and pending payment drafts in
 /// platform-backed encrypted storage. Migrates existing values on first read.
@@ -175,11 +192,6 @@ class Api {
   bool serverOffline = false;
   bool get offlineMode => serverOffline || session?.offline == true;
   final SecureLocalStore _preferences = SecureLocalStore();
-  static final _offlinePasswordKdf = Pbkdf2(
-    macAlgorithm: Hmac.sha256(),
-    iterations: 600000,
-    bits: 256,
-  );
 
   String _localAccountKey(String user) =>
       'wisata.local-account.${base.authority}.$user';
@@ -231,12 +243,10 @@ class Api {
       if (DateTime.now().difference(savedAt) > const Duration(days: 14)) {
         return null;
       }
-      final salt = base64Url.decode(saved['salt'] as String);
-      final calculated = await _offlinePasswordKdf.deriveKey(
-        secretKey: SecretKey(utf8.encode(password)),
-        nonce: salt,
+      final salt = saved['salt'] as String;
+      final bytes = await Isolate.run(
+        () => _deriveOfflinePasswordBytes(password, salt),
       );
-      final bytes = await calculated.extractBytes();
       final expected = base64Url.decode(saved['verifier'] as String);
       if (bytes.length != expected.length) return null;
       var mismatch = 0;
@@ -258,8 +268,8 @@ class Api {
   }
 
   Future<void> _rememberOfflineLogin(String password, Session value) async {
-    // PBKDF2 600k in Dart web JS blocks the UI thread for a long time and
-    // makes a successful login look stuck. Offline login stays native-only.
+    // Offline login stays native-only. PBKDF2 runs in a background isolate so
+    // it does not hold the first screen's animation or input thread.
     if (kIsWeb) return;
     try {
       await _preferences.write(_reconnectPasswordKey(value.user), password);
@@ -267,10 +277,6 @@ class Api {
         base64Url.encode(
           List.generate(24, (_) => Random.secure().nextInt(256)),
         ),
-      );
-      final verifier = await _offlinePasswordKdf.deriveKey(
-        secretKey: SecretKey(utf8.encode(password)),
-        nonce: base64Url.decode(salt),
       );
       await _preferences.write(
         _localAccountKey(value.user),
@@ -280,7 +286,11 @@ class Api {
           'role': value.role.name,
           'station': value.station,
           'salt': salt,
-          'verifier': base64Url.encode(await verifier.extractBytes()),
+          'verifier': base64Url.encode(
+            await Isolate.run(
+              () => _deriveOfflinePasswordBytes(password, salt),
+            ),
+          ),
           'savedAt': DateTime.now().toIso8601String(),
         }),
       );
@@ -517,19 +527,12 @@ class Api {
           )
           as Json;
 
-  Future<Json> closeShift(int closingCash, String id, {String? pin}) async =>
+  Future<Json> closeShift(int closingCash, String id) async =>
       await _send(
             'shifts/close',
-            body: {
-              'closingCash': closingCash,
-              'requestId': id,
-              if (pin != null) 'pin': pin,
-            },
+            body: {'closingCash': closingCash, 'requestId': id},
           )
           as Json;
-
-  Future<void> setShiftPin(String pin) async =>
-      await _send('shifts/pin', body: {'pin': pin});
 
   Future<List<Json>> shiftAlerts({bool dashboard = false}) async =>
       (await _send(
@@ -537,6 +540,10 @@ class Api {
                 query: dashboard ? const {'surface': 'dashboard'} : null,
               )
               as List)
+          .cast<Json>();
+
+  Future<List<Json>> shiftReports(String from, String to) async =>
+      (await _send('shifts/reports', query: {'from': from, 'to': to}) as List)
           .cast<Json>();
 
   Future<List<Json>> scans() async =>

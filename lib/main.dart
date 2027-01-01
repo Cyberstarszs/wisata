@@ -416,9 +416,10 @@ class _WorkspaceState extends State<Workspace> {
           // Cached reads remain available while the status probe is offline.
         }
       }
-      if (mounted) {
+      final offlineNow = widget.api.offlineMode;
+      if (mounted && wasOffline != offlineNow) {
         setState(() {
-          if (wasOffline && !widget.api.offlineMode) {
+          if (wasOffline && !offlineNow) {
             scrollKeys[tab] = (scrollKeys[tab] ?? 0) + 1;
           }
         });
@@ -500,7 +501,7 @@ class _WorkspaceState extends State<Workspace> {
           ];
     final pages = switch (role) {
       Role.loket => [
-        SalesPage(api, key: ValueKey(scrollKeys[0] ?? 0)),
+        SalesPage(api),
         HistoryPage(api, activeKey: scrollKeys[1] ?? 0),
         AccountPage(api, widget.onLogout),
       ],
@@ -558,12 +559,7 @@ class _WorkspaceState extends State<Workspace> {
               surfaceTintColor: Colors.transparent,
               elevation: 0,
               actions: [
-                OwnerNotificationsButton(
-                  api: api,
-                  onPinConfigured: () => setState(() {
-                    scrollKeys[0] = (scrollKeys[0] ?? 0) + 1;
-                  }),
-                ),
+                OwnerNotificationsButton(api: api),
                 const SizedBox(width: 8),
               ],
             )

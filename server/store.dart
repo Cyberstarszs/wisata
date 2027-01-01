@@ -438,15 +438,57 @@ class TicketStore {
       .where((row) => row['station'] == station && row['status'] == 'open')
       .firstOrNull;
 
-  Json? cashierShiftSummary(Json? shift) => shift == null
-      ? null
-      : {
-          'id': shift['id'],
-          'station': shift['station'],
-          'cashier': shift['cashier'],
-          'status': shift['status'],
-          'openedAt': shift['openedAt'],
-        };
+  Json? cashierShiftSummary(Json? shift) {
+    if (shift == null) return null;
+    final paid = _tickets
+        .where(
+          (ticket) =>
+              ticket['shiftId'] == shift['id'] && _payStatus(ticket) == 'paid',
+        )
+        .toList();
+    int income([String? method]) => paid
+        .where((ticket) => method == null || ticket['method'] == method)
+        .fold<int>(0, (sum, ticket) => sum + (ticket['total'] as int? ?? 0));
+    final expected =
+        shift['expectedClosingCash'] as int? ??
+        (shift['status'] == 'open'
+            ? expectedShiftCash(
+                shift['cashier'] as String,
+                shift['station'] as String,
+              )
+            : 0);
+    return {
+      'id': shift['id'],
+      'station': shift['station'],
+      'cashier': shift['cashier'],
+      'status': shift['status'],
+      'openedAt': shift['openedAt'],
+      if (shift['closedAt'] is String) 'closedAt': shift['closedAt'],
+      'openingCash': shift['openingCash'] ?? 0,
+      'expectedClosingCash': expected,
+      if (shift['closingCash'] is int) 'closingCash': shift['closingCash'],
+      if (shift['closingVariance'] is int)
+        'closingVariance': shift['closingVariance'],
+      'paidSales': paid
+          .map(
+            (row) =>
+                row['orderNo'] ??
+                row['orderId'] ??
+                row['requestId'] ??
+                row['number'],
+          )
+          .toSet()
+          .length,
+      'ticketCount': paid.fold<int>(
+        0,
+        (sum, row) => sum + (row['quantity'] as int? ?? 0),
+      ),
+      'cashIncome': income('tunai'),
+      'qrisIncome': income('qris'),
+      'transferIncome': income('transfer'),
+      'totalIncome': income(),
+    };
+  }
 
   List<Json> shiftAlerts() => _shifts
       .where(
@@ -454,8 +496,7 @@ class TicketStore {
             row['openingVariance'] != null && row['openingVariance'] != 0 ||
             row['closingVariance'] is int &&
                 (row['closingVariance'] as int).abs() >
-                    (row['closingTolerance'] as int? ?? 0) ||
-            (row['closeFailedAttempts'] as int? ?? 0) >= 5,
+                    (row['closingTolerance'] as int? ?? 0),
       )
       .toList()
       .reversed
@@ -537,12 +578,7 @@ class TicketStore {
             .fold<int>(0, (sum, ticket) => sum + (ticket['total'] as int));
   }
 
-  Json closeShift(
-    Json input,
-    String cashier,
-    String station, {
-    required bool ownerPinValid,
-  }) {
+  Json closeShift(Json input, String cashier, String station) {
     final requestId = input['requestId'];
     final closingCash = input['closingCash'];
     if (requestId is! String ||
@@ -567,59 +603,6 @@ class TicketStore {
     final expected = expectedShiftCash(cashier, station);
     final variance = closingCash - expected;
     final tolerance = _settings['cashVarianceTolerance'] as int? ?? 5000;
-    final previousAttempts = shift['closeFailedAttempts'] as int? ?? 0;
-    var attemptCount = previousAttempts;
-    if (variance.abs() > tolerance &&
-        !(previousAttempts >= 5 && ownerPinValid)) {
-      final previousIds = (shift['closeFailedRequestIds'] as List? ?? [])
-          .cast<String>();
-      if (!previousIds.contains(requestId)) {
-        final attempts = previousAttempts + 1;
-        attemptCount = attempts;
-        final requestIds = [...previousIds, requestId];
-        if (requestIds.length > 100) {
-          requestIds.removeRange(0, requestIds.length - 100);
-        }
-        final newlyAlerted =
-            attempts >= 5 && shift['ownerAlertRaisedAt'] is! String;
-        final failed = <String, dynamic>{
-          ...shift,
-          'closeFailedAttempts': attempts,
-          'closeFailedRequestIds': requestIds,
-          'lastCloseAttemptAt': _now(),
-          'lastCloseAttemptedCash': closingCash,
-          'lastCloseExpectedCash': expected,
-          'lastCloseVariance': variance,
-          if (newlyAlerted) 'ownerAlertRaisedAt': _now(),
-        };
-        _commit(
-          _tickets,
-          shifts: [
-            for (final row in _shifts) row['id'] == shift['id'] ? failed : row,
-          ],
-          audit: [
-            ..._log(
-              cashier,
-              newlyAlerted
-                  ? 'Peringatan selisih shift ke Owner'
-                  : 'Tutup shift ditolak',
-              '$station · percobaan $attempts · selisih ${_rupiah(variance.abs())}',
-            ),
-          ],
-        );
-      }
-      throw ApiError(
-        403,
-        attemptCount >= 5
-            ? (shiftPinConfigured ? 'owner_pin_required' : 'owner_pin_not_set')
-            : 'cash_variance_exceeds_tolerance',
-        attemptCount >= 5
-            ? (shiftPinConfigured
-                  ? 'Batas percobaan tercapai. Masukkan PIN persetujuan Owner.'
-                  : 'Batas percobaan tercapai. Owner perlu mengatur PIN persetujuan.')
-            : 'Tutup shift ditolak. Hitung ulang kas; selisih melewati batas Owner.',
-      );
-    }
     final closed = <String, dynamic>{
       ...shift,
       'status': 'closed',
@@ -629,10 +612,6 @@ class TicketStore {
       'closingCash': closingCash,
       'closingVariance': variance,
       'closingTolerance': tolerance,
-      'pinApproved': variance.abs() > tolerance,
-      'pinApprovedAt': variance.abs() > tolerance ? _now() : null,
-      'approvedBy': variance.abs() > tolerance ? 'PIN Owner' : null,
-      'closeFailedRequestIds': shift['closeFailedRequestIds'] ?? <String>[],
     };
     final updated = [
       for (final row in _shifts) row['id'] == shift['id'] ? closed : row,
@@ -650,6 +629,25 @@ class TicketStore {
   }
 
   List<Json> shifts() => List.of(_shifts.reversed);
+
+  List<Json> shiftReports(String from, String to) => _shifts
+      .where((shift) {
+        if (shift['status'] != 'closed' || shift['closedAt'] is! String) {
+          return false;
+        }
+        final date = DateTime.parse(shift['closedAt'] as String)
+            .toUtc()
+            .add(const Duration(hours: 7))
+            .toIso8601String()
+            .substring(0, 10);
+        return date.compareTo(from) >= 0 && date.compareTo(to) <= 0;
+      })
+      .toList()
+      .reversed
+      .take(500)
+      .map((shift) => cashierShiftSummary(shift)!)
+      .toList();
+
   List<Json> audit() => _audit.reversed.take(250).toList();
   List<Json> credentials() => List.of(_users);
   void recordActivity(String actor, String action, String reference) =>
