@@ -1397,6 +1397,62 @@ class _ReasonDialogState extends State<ReasonDialog> {
   );
 }
 
+class ShiftOpenDialog extends StatefulWidget {
+  const ShiftOpenDialog({super.key});
+
+  @override
+  State<ShiftOpenDialog> createState() => _ShiftOpenDialogState();
+}
+
+class _ShiftOpenDialogState extends State<ShiftOpenDialog> {
+  final cash = TextEditingController(text: '200.000');
+
+  @override
+  void dispose() {
+    cash.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final amount = parseNominal(cash.text);
+    return AlertDialog(
+      title: const Text('Buka shift'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text('Hitung uang di laci sebelum mulai transaksi.'),
+          const SizedBox(height: 10),
+          TextField(
+            controller: cash,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            inputFormatters: const [ThousandsSeparatorInputFormatter()],
+            decoration: const InputDecoration(
+              labelText: 'Kas awal',
+              prefixText: 'Rp ',
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Batal'),
+        ),
+        FilledButton(
+          onPressed: amount == null
+              ? null
+              : () => Navigator.pop(context, amount),
+          child: const Text('Buka shift'),
+        ),
+      ],
+    );
+  }
+}
+
 class AccountPage extends StatefulWidget {
   const AccountPage(this.api, this.onLogout, {super.key, this.back});
   final Api api;
@@ -1438,6 +1494,39 @@ class _AccountPageState extends State<AccountPage> {
       }
     } finally {
       if (mounted) setState(() => shiftLoading = false);
+    }
+  }
+
+  Future<void> openShift() async {
+    if (shiftBusy) return;
+    final openingCash = await showDialog<int>(
+      context: context,
+      builder: (_) => const ShiftOpenDialog(),
+    );
+    if (openingCash == null || !mounted) return;
+    setState(() {
+      shiftBusy = true;
+      shiftError = null;
+    });
+    try {
+      final opened = await api.openShift(openingCash, requestId());
+      if (!mounted) return;
+      setState(() => shiftInfo = {'shift': opened});
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Shift dibuka.')));
+    } on Failure catch (failure) {
+      try {
+        final latest = await api.currentShift();
+        if (mounted) setState(() => shiftInfo = latest);
+      } on Failure {
+        if (mounted) setState(() => shiftError = failure.message);
+      }
+      if (mounted && shiftInfo?['shift'] == null) {
+        setState(() => shiftError = failure.message);
+      }
+    } finally {
+      if (mounted) setState(() => shiftBusy = false);
     }
   }
 
@@ -1567,8 +1656,8 @@ class _AccountPageState extends State<AccountPage> {
                       ),
                       Text(
                         shiftInfo?['shift'] != null
-                            ? 'Shift ${shiftInfo?['shift']['id']}'
-                            : 'Buka shift dari menu Transaksi untuk mulai menerima pembayaran.',
+                            ? 'Shift ${shiftInfo?['shift']['scheduleName'] ?? shiftInfo?['shift']['id']} · ${shiftInfo?['shift']['id']}'
+                            : 'Buka shift sebelum mulai menerima pembayaran.',
                         style: const TextStyle(color: muted, fontSize: 12),
                       ),
                     ],
@@ -1584,6 +1673,17 @@ class _AccountPageState extends State<AccountPage> {
                           )
                         : const Icon(Icons.lock_outline_rounded),
                     label: const Text('Tutup'),
+                  )
+                else
+                  TextButton.icon(
+                    onPressed: shiftBusy ? null : openShift,
+                    icon: shiftBusy
+                        ? const SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.lock_open_rounded),
+                    label: const Text('Buka'),
                   ),
               ],
             ),

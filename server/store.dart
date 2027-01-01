@@ -58,6 +58,16 @@ class TicketStore {
     _revision = 1;
   }
 
+  /// Creates an isolated, non-persistent store for API integration tests.
+  TicketStore.forTesting(Directory dataDirectory, {Json? initialState})
+    : staticQris = null,
+      _dataDirectory = dataDirectory,
+      _persistence = null {
+    dataDirectory.createSync(recursive: true);
+    _openLock('${dataDirectory.path}/test-store');
+    if (initialState != null) _loadState(initialState);
+  }
+
   static Future<TicketStore> openMySql(
     Directory dataDirectory, {
     String? staticQris,
@@ -145,7 +155,6 @@ class TicketStore {
     _corrections = ((state['corrections'] as List?) ?? []).cast<Json>();
     _tariffHistory = ((state['tariffHistory'] as List?) ?? []).cast<Json>();
     _shifts = ((state['shifts'] as List?) ?? []).cast<Json>();
-    _shiftPin = state['shiftPin'] as Json?;
   }
 
   final String? staticQris;
@@ -298,6 +307,7 @@ class TicketStore {
     'qrisAutoEnabled': false,
     'transferAccounts': <Json>[],
     'cameraSources': <Json>[],
+    'shiftSchedules': <Json>[],
     'stations': [
       {'name': 'Loket Utama', 'kind': 'loket', 'active': true},
       {'name': 'Pintu Utama', 'kind': 'validasi', 'active': true},
@@ -309,7 +319,6 @@ class TicketStore {
   List<Json> _corrections = [];
   List<Json> _tariffHistory = [];
   List<Json> _shifts = [];
-  Json? _shiftPin;
 
   static String _now() => DateTime.now().toUtc().toIso8601String();
 
@@ -324,7 +333,6 @@ class TicketStore {
     List<Json>? corrections,
     List<Json>? tariffHistory,
     List<Json>? shifts,
-    Json? shiftPin,
   }) {
     _revision++;
     if (_persistence != null) {
@@ -346,9 +354,6 @@ class TicketStore {
         _captureListChanges('tariffHistory', _tariffHistory, tariffHistory);
       }
       if (shifts != null) _captureListChanges('shifts', _shifts, shifts);
-      if (shiftPin != null) {
-        _captureChange(MySqlRecordChange('shiftPin', 'main', 0, shiftPin));
-      }
     }
     _tickets = next;
     if (camera != null) _camera = camera;
@@ -360,7 +365,6 @@ class TicketStore {
     if (corrections != null) _corrections = corrections;
     if (tariffHistory != null) _tariffHistory = tariffHistory;
     if (shifts != null) _shifts = shifts;
-    if (shiftPin != null) _shiftPin = shiftPin;
   }
 
   Future<void> flush() async {
@@ -391,9 +395,6 @@ class TicketStore {
     _captureListChanges('corrections', const [], _corrections);
     _captureListChanges('tariffHistory', const [], _tariffHistory);
     _captureListChanges('shifts', const [], _shifts);
-    if (_shiftPin != null) {
-      _captureChange(MySqlRecordChange('shiftPin', 'main', 0, _shiftPin));
-    }
   }
 
   void _captureChange(MySqlRecordChange change) =>
@@ -444,18 +445,6 @@ class TicketStore {
 
   Json settings() => Map.of(_settings);
 
-  bool get shiftPinConfigured => _shiftPin != null;
-  Json? get shiftPinDigest => _shiftPin == null ? null : Map.of(_shiftPin!);
-
-  Json setShiftPin(Json digest, String owner) {
-    _commit(
-      _tickets,
-      shiftPin: digest,
-      audit: _log(owner, 'PIN shift diperbarui', 'Otorisasi tutup shift'),
-    );
-    return {'configured': true};
-  }
-
   Json? currentShift(String station) => _shifts
       .where((row) => row['station'] == station && row['status'] == 'open')
       .firstOrNull;
@@ -483,6 +472,15 @@ class TicketStore {
       'id': shift['id'],
       'station': shift['station'],
       'cashier': shift['cashier'],
+      if (shift['scheduleId'] is String) 'scheduleId': shift['scheduleId'],
+      if (shift['scheduleName'] is String)
+        'scheduleName': shift['scheduleName'],
+      if (shift['scheduledStartTime'] is String)
+        'scheduledStartTime': shift['scheduledStartTime'],
+      if (shift['scheduledEndTimeLabel'] is String)
+        'scheduledEndTime': shift['scheduledEndTimeLabel'],
+      if (shift['scheduledEndAt'] is String)
+        'scheduledEndAt': shift['scheduledEndAt'],
       'status': shift['status'],
       'openedAt': shift['openedAt'],
       if (shift['closedAt'] is String) 'closedAt': shift['closedAt'],
@@ -518,12 +516,97 @@ class TicketStore {
             row['openingVariance'] != null && row['openingVariance'] != 0 ||
             row['closingVariance'] is int &&
                 (row['closingVariance'] as int).abs() >
-                    (row['closingTolerance'] as int? ?? 0),
+                    (row['closingTolerance'] as int? ?? 0) ||
+            _shiftScheduleOverdue(row),
       )
       .toList()
       .reversed
       .take(100)
+      .map(
+        (row) => {
+          ...row,
+          'alertType': _shiftScheduleOverdue(row)
+              ? 'schedule_overdue'
+              : row['closingVariance'] is int
+              ? 'closing_variance'
+              : 'opening_variance',
+        },
+      )
       .toList();
+
+  bool _shiftScheduleOverdue(Json shift) {
+    if (shift['status'] != 'open' || shift['scheduledEndAt'] is! String) {
+      return false;
+    }
+    final scheduledEnd = DateTime.tryParse(shift['scheduledEndAt'] as String);
+    return scheduledEnd != null && DateTime.now().toUtc().isAfter(scheduledEnd);
+  }
+
+  static int _minute(String value) {
+    final parts = value.split(':');
+    return int.parse(parts[0]) * 60 + int.parse(parts[1]);
+  }
+
+  static bool shiftScheduleIsActive(Json schedule, DateTime nowWib) {
+    if (schedule['active'] != true ||
+        schedule['startTime'] is! String ||
+        schedule['endTime'] is! String ||
+        schedule['days'] is! List ||
+        !RegExp(
+          r'^([01]\d|2[0-3]):[0-5]\d$',
+        ).hasMatch(schedule['startTime'] as String) ||
+        !RegExp(
+          r'^([01]\d|2[0-3]):[0-5]\d$',
+        ).hasMatch(schedule['endTime'] as String)) {
+      return false;
+    }
+    final start = _minute(schedule['startTime'] as String);
+    final end = _minute(schedule['endTime'] as String);
+    final minuteOfDay = nowWib.hour * 60 + nowWib.minute;
+    final days = (schedule['days'] as List).whereType<int>().toSet();
+    if (start < end) {
+      return days.contains(nowWib.weekday) &&
+          minuteOfDay >= start &&
+          minuteOfDay < end;
+    }
+    if (minuteOfDay >= start) return days.contains(nowWib.weekday);
+    if (minuteOfDay < end) {
+      return days.contains(nowWib.subtract(const Duration(days: 1)).weekday);
+    }
+    return false;
+  }
+
+  static Set<int> _shiftScheduleSlots(Json schedule) {
+    final slots = <int>{};
+    final monday = DateTime.utc(2024, 1, 1);
+    for (var minute = 0; minute < 7 * 24 * 60; minute++) {
+      if (shiftScheduleIsActive(
+        schedule,
+        monday.add(Duration(minutes: minute)),
+      )) {
+        slots.add(minute);
+      }
+    }
+    return slots;
+  }
+
+  static DateTime _scheduledEnd(Json schedule, DateTime nowWib) {
+    final end = (schedule['endTime'] as String).split(':');
+    var value = DateTime.utc(
+      nowWib.year,
+      nowWib.month,
+      nowWib.day,
+      int.parse(end[0]),
+      int.parse(end[1]),
+    );
+    if (_minute(schedule['startTime'] as String) >=
+            _minute(schedule['endTime'] as String) &&
+        nowWib.hour * 60 + nowWib.minute >=
+            _minute(schedule['startTime'] as String)) {
+      value = value.add(const Duration(days: 1));
+    }
+    return value.subtract(const Duration(hours: 7));
+  }
 
   Json openShift(Json input, String cashier, String station) {
     final requestId = input['requestId'];
@@ -539,7 +622,9 @@ class TicketStore {
         .where((row) => row['openRequestId'] == requestId)
         .firstOrNull;
     if (repeated != null) return repeated;
-    final active = _shifts.where((row) => row['status'] == 'open').firstOrNull;
+    final active = _shifts
+        .where((row) => row['status'] == 'open' && row['station'] == station)
+        .firstOrNull;
     if (active != null) {
       throw ApiError(
         409,
@@ -557,10 +642,51 @@ class TicketStore {
         ? null
         : previous.first['closingCash'] as int;
     final variance = expected == null ? 0 : openingCash - expected;
+    final nowWib = DateTime.now().toUtc().add(const Duration(hours: 7));
+    final schedules = ((_settings['shiftSchedules'] as List?) ?? const [])
+        .cast<Json>()
+        .where((schedule) {
+          final assignedStations = (schedule['stations'] as List? ?? const [])
+              .cast<String>();
+          final assignedUsers = (schedule['users'] as List? ?? const [])
+              .cast<String>();
+          return schedule['active'] == true &&
+              (assignedStations.isEmpty ||
+                  assignedStations.contains(station)) &&
+              (assignedUsers.isEmpty || assignedUsers.contains(cashier));
+        })
+        .where((schedule) => shiftScheduleIsActive(schedule, nowWib))
+        .toList();
+    final hasActiveSchedules =
+        ((_settings['shiftSchedules'] as List?) ?? const [])
+            .whereType<Json>()
+            .any((schedule) => schedule['active'] == true);
+    if (hasActiveSchedules && schedules.isEmpty) {
+      throw const ApiError(
+        403,
+        'shift_schedule_unavailable',
+        'Tidak ada jadwal shift aktif untuk akun dan stasiun ini.',
+      );
+    }
+    if (schedules.length > 1) {
+      throw const ApiError(
+        409,
+        'shift_schedule_ambiguous',
+        'Jadwal shift bertumpuk. Minta Owner memperbaiki jadwal.',
+      );
+    }
+    final schedule = schedules.firstOrNull;
     final row = <String, dynamic>{
       'id': 'SHIFT-${(_shifts.length + 1).toString().padLeft(6, '0')}',
       'station': station,
       'cashier': cashier,
+      if (schedule != null) ...{
+        'scheduleId': schedule['id'],
+        'scheduleName': schedule['name'],
+        'scheduledStartTime': schedule['startTime'],
+        'scheduledEndTimeLabel': schedule['endTime'],
+        'scheduledEndAt': _scheduledEnd(schedule, nowWib).toIso8601String(),
+      },
       'status': 'open',
       'openRequestId': requestId,
       'openedAt': _now(),
@@ -791,6 +917,49 @@ class TicketStore {
     final existing = _users
         .where((row) => row['user'] == user['user'])
         .firstOrNull;
+    final activeScheduleAssignment =
+        ((_settings['shiftSchedules'] as List?) ?? const [])
+            .whereType<Json>()
+            .any(
+              (schedule) =>
+                  schedule['active'] == true &&
+                  ((schedule['users'] as List?) ?? const []).contains(
+                    user['user'],
+                  ),
+            );
+    if (activeScheduleAssignment &&
+        (user['role'] != 'loket' || user['active'] != true)) {
+      throw const ApiError(
+        409,
+        'account_in_shift_schedule',
+        'Lepas akun dari jadwal shift aktif sebelum mengubah peran atau menonaktifkannya.',
+      );
+    }
+    final activeShift = _shifts
+        .where(
+          (shift) =>
+              shift['cashier'] == user['user'] && shift['status'] == 'open',
+        )
+        .firstOrNull;
+    final effectiveStation =
+        user['station'] ??
+        (_settings['stations'] as List)
+            .cast<Json>()
+            .where(
+              (station) =>
+                  station['kind'] == 'loket' && station['active'] == true,
+            )
+            .firstOrNull?['name'];
+    if (activeShift != null &&
+        (user['role'] != 'loket' ||
+            user['active'] != true ||
+            effectiveStation != activeShift['station'])) {
+      throw const ApiError(
+        409,
+        'account_has_open_shift',
+        'Tutup shift aktif sebelum mengubah peran, stasiun, atau status akun.',
+      );
+    }
     final stamp = _now();
     final updated = {
       ...?existing,
@@ -843,7 +1012,9 @@ class TicketStore {
         cashVarianceTolerance > 1000000000 ||
         qrisAutoEnabled is! bool ||
         transferAccounts is! List ||
-        transferAccounts.length > 10) {
+        transferAccounts.length > 10 ||
+        (body['shiftSchedules'] is List &&
+            (body['shiftSchedules'] as List).length > 30)) {
       throw const ApiError(
         422,
         'invalid_settings',
@@ -895,6 +1066,122 @@ class TicketStore {
         'kind': station['kind'] as String,
         'active': station['active'] as bool,
       });
+    }
+    final shiftSchedules =
+        body['shiftSchedules'] ?? _settings['shiftSchedules'] ?? <Json>[];
+    final scheduleIds = <String>{};
+    final cleanShiftSchedules = <Json>[];
+    if (shiftSchedules is! List || shiftSchedules.length > 30) {
+      throw const ApiError(
+        422,
+        'invalid_shift_schedule',
+        'Periksa jadwal shift yang disimpan.',
+      );
+    }
+    final activeLoketNames = cleanStations
+        .where((row) => row['kind'] == 'loket' && row['active'] == true)
+        .map((row) => row['name'] as String)
+        .toSet();
+    final activeLoketUsers = _users
+        .where((row) => row['role'] == 'loket' && row['active'] == true)
+        .map((row) => row['user'] as String)
+        .toSet();
+    if (!_users.any((row) => row['user'] == 'loket')) {
+      activeLoketUsers.add('loket');
+    }
+    for (final schedule in shiftSchedules) {
+      if (schedule is! Json ||
+          schedule['id'] is! String ||
+          !RegExp(
+            r'^[A-Za-z0-9_-]{8,80}$',
+          ).hasMatch(schedule['id'] as String) ||
+          !scheduleIds.add(schedule['id'] as String) ||
+          schedule['name'] is! String ||
+          (schedule['name'] as String).trim().isEmpty ||
+          (schedule['name'] as String).trim().length > 50 ||
+          schedule['startTime'] is! String ||
+          !RegExp(
+            r'^([01]\d|2[0-3]):[0-5]\d$',
+          ).hasMatch(schedule['startTime'] as String) ||
+          schedule['endTime'] is! String ||
+          !RegExp(
+            r'^([01]\d|2[0-3]):[0-5]\d$',
+          ).hasMatch(schedule['endTime'] as String) ||
+          schedule['startTime'] == schedule['endTime'] ||
+          schedule['days'] is! List ||
+          (schedule['days'] as List).isEmpty ||
+          (schedule['days'] as List).any(
+            (day) => day is! int || day < 1 || day > 7,
+          ) ||
+          (schedule['days'] as List).toSet().length !=
+              (schedule['days'] as List).length ||
+          schedule['stations'] is! List ||
+          schedule['users'] is! List ||
+          (schedule['stations'] as List).any((item) => item is! String) ||
+          (schedule['users'] as List).any((item) => item is! String) ||
+          schedule['active'] is! bool) {
+        throw const ApiError(
+          422,
+          'invalid_shift_schedule',
+          'Periksa nama, waktu, hari, dan penugasan jadwal shift.',
+        );
+      }
+      final assignedStations = (schedule['stations'] as List).cast<String>();
+      final assignedUsers = (schedule['users'] as List).cast<String>();
+      if (assignedStations.toSet().length != assignedStations.length ||
+          assignedUsers.toSet().length != assignedUsers.length ||
+          assignedStations.any((item) => !activeLoketNames.contains(item)) ||
+          assignedUsers.any((item) => !activeLoketUsers.contains(item)) ||
+          assignedUsers.any((user) {
+            final account = _users
+                .where((row) => row['user'] == user)
+                .firstOrNull;
+            final assigned = account?['station'];
+            return assigned is String &&
+                assignedStations.isNotEmpty &&
+                !assignedStations.contains(assigned);
+          })) {
+        throw const ApiError(
+          422,
+          'invalid_shift_assignment',
+          'Jadwal hanya dapat ditugaskan ke loket dan akun Loket aktif.',
+        );
+      }
+      cleanShiftSchedules.add({
+        'id': schedule['id'],
+        'name': (schedule['name'] as String).trim(),
+        'startTime': schedule['startTime'],
+        'endTime': schedule['endTime'],
+        'days': (schedule['days'] as List).cast<int>()..sort(),
+        'stations': List<String>.of(assignedStations),
+        'users': List<String>.of(assignedUsers),
+        'active': schedule['active'],
+      });
+    }
+    final activeSchedules = cleanShiftSchedules
+        .where((schedule) => schedule['active'] == true)
+        .toList();
+    final slotSets = [
+      for (final schedule in activeSchedules) _shiftScheduleSlots(schedule),
+    ];
+    for (var left = 0; left < activeSchedules.length; left++) {
+      final a = activeSchedules[left];
+      final aStations = (a['stations'] as List).cast<String>();
+      for (var right = left + 1; right < activeSchedules.length; right++) {
+        final b = activeSchedules[right];
+        final bStations = (b['stations'] as List).cast<String>();
+        final stationOverlap =
+            aStations.isEmpty ||
+            bStations.isEmpty ||
+            aStations.any(bStations.contains);
+        if (stationOverlap && slotSets[left].any(slotSets[right].contains)) {
+          throw const ApiError(
+            409,
+            'shift_schedule_conflict',
+            'Jadwal shift aktif bertumpuk pada stasiun yang sama.',
+          );
+        }
+      }
     }
     if (!(cleanStations.any(
           (s) => s['kind'] == 'loket' && s['active'] == true,
@@ -968,9 +1255,48 @@ class TicketStore {
       }
     }
     for (final oldName in oldStations.keys) {
+      final old = oldStations[oldName]!;
+      final nextStation = newStations[oldName];
+      final stationHasActiveShift = _shifts.any(
+        (shift) => shift['station'] == oldName && shift['status'] == 'open',
+      );
+      final stationHasAssignedUsers = _users.any(
+        (user) =>
+            user['active'] == true &&
+            user['station'] == oldName &&
+            user['role'] == old['kind'],
+      );
+      if (nextStation != null &&
+          old['kind'] != nextStation['kind'] &&
+          (_tickets.any((ticket) => ticket['station'] == oldName) ||
+              _users.any((user) => user['station'] == oldName) ||
+              _shifts.any((shift) => shift['station'] == oldName))) {
+        throw ApiError(
+          422,
+          'station_kind_in_use',
+          'Jenis stasiun $oldName sudah dipakai data. Buat stasiun baru untuk jenis yang berbeda.',
+        );
+      }
+      if (stationHasActiveShift &&
+          (nextStation == null || nextStation['active'] != true)) {
+        throw ApiError(
+          409,
+          'station_has_open_shift',
+          'Tutup shift aktif di $oldName sebelum menonaktifkan atau menghapus stasiun.',
+        );
+      }
+      if (stationHasAssignedUsers &&
+          (nextStation == null || nextStation['active'] != true)) {
+        throw ApiError(
+          409,
+          'station_has_active_users',
+          'Pindahkan akun aktif dari $oldName sebelum menonaktifkan atau menghapus stasiun.',
+        );
+      }
       if (!newStations.containsKey(oldName) &&
           (_tickets.any((t) => t['station'] == oldName) ||
-              _users.any((u) => u['station'] == oldName))) {
+              _users.any((u) => u['station'] == oldName) ||
+              _shifts.any((shift) => shift['station'] == oldName))) {
         throw ApiError(
           422,
           'station_in_use',
@@ -989,6 +1315,7 @@ class TicketStore {
       'qrisAutoEnabled': qrisAutoEnabled,
       'transferAccounts': cleanTransferAccounts,
       'cameraSources': _settings['cameraSources'] ?? <Json>[],
+      'shiftSchedules': cleanShiftSchedules,
       'stations': cleanStations,
       'revision': (_settings['revision'] as int) + 1,
     };
@@ -1104,6 +1431,13 @@ class TicketStore {
       log(
         'Rekening transfer diubah',
         '${cleanTransferAccounts.length} rekening tersimpan',
+      );
+    }
+    if (jsonEncode(_settings['shiftSchedules'] ?? []) !=
+        jsonEncode(cleanShiftSchedules)) {
+      log(
+        'Jadwal shift diperbarui',
+        '${cleanShiftSchedules.where((row) => row['active'] == true).length} jadwal aktif',
       );
     }
     final auditEntries = entries.isEmpty
@@ -2550,27 +2884,29 @@ class TicketStore {
   }
 
   String? _saveCameraImage(String eventId, Json raw, Json input) {
-    final encoded = _findCameraValue(raw, [
-      'image',
-      'image_data',
-      'imagedata',
-      'snapshot',
-      'picture',
-      'pic',
-      'jpeg',
-      'jpg',
-      'base64',
-    ]) ?? _findCameraValue(input, [
-      'image',
-      'image_data',
-      'imagedata',
-      'snapshot',
-      'picture',
-      'pic',
-      'jpeg',
-      'jpg',
-      'base64',
-    ]);
+    final encoded =
+        _findCameraValue(raw, [
+          'image',
+          'image_data',
+          'imagedata',
+          'snapshot',
+          'picture',
+          'pic',
+          'jpeg',
+          'jpg',
+          'base64',
+        ]) ??
+        _findCameraValue(input, [
+          'image',
+          'image_data',
+          'imagedata',
+          'snapshot',
+          'picture',
+          'pic',
+          'jpeg',
+          'jpg',
+          'base64',
+        ]);
     if (encoded == null || encoded.length < 100 || encoded.length > 7000000) {
       return null;
     }

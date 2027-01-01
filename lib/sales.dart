@@ -187,10 +187,6 @@ class _CashSuggestions extends StatelessWidget {
   }
 }
 
-String _shiftFailureText(Failure failure) => failure.code == 'not_found'
-    ? 'Server belum memuat fitur shift. Mulai ulang server lokal.'
-    : failure.message;
-
 class _CartLine {
   const _CartLine({
     required this.name,
@@ -224,8 +220,15 @@ class _CartLine {
 }
 
 class SalesPage extends StatefulWidget {
-  const SalesPage(this.api, {super.key});
+  const SalesPage(
+    this.api, {
+    super.key,
+    required this.onManageShift,
+    this.active = true,
+  });
   final Api api;
+  final VoidCallback onManageShift;
+  final bool active;
   @override
   State<SalesPage> createState() => _SalesPageState();
 }
@@ -233,7 +236,6 @@ class SalesPage extends StatefulWidget {
 class _SalesPageState extends State<SalesPage> {
   final secure = SecureLocalStore();
   final people = TextEditingController(text: '1');
-  final openingCash = TextEditingController(text: '200.000');
   final cashReceived = TextEditingController();
   final transferReference = TextEditingController();
   late final storageKey =
@@ -251,8 +253,6 @@ class _SalesPageState extends State<SalesPage> {
   Future<void> cartSaveQueue = Future<void>.value();
   Json? shiftInfo;
   bool shiftLoading = true;
-  bool shiftBusy = false;
-  bool shiftEndpointMissing = false;
   Json? unresolved;
   Json? config;
   bool offlineMode = false;
@@ -319,6 +319,12 @@ class _SalesPageState extends State<SalesPage> {
     });
   }
 
+  @override
+  void didUpdateWidget(covariant SalesPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.active && widget.active) unawaited(refresh());
+  }
+
   Future<void> refresh() async {
     await readDraft();
     try {
@@ -373,7 +379,6 @@ class _SalesPageState extends State<SalesPage> {
           error = cachedConfig == null || cachedShift == null
               ? failure.message
               : null;
-          shiftEndpointMissing = failure.code == 'not_found';
           shiftLoading = false;
         });
       }
@@ -683,52 +688,9 @@ class _SalesPageState extends State<SalesPage> {
   void dispose() {
     syncTimer?.cancel();
     people.dispose();
-    openingCash.dispose();
     cashReceived.dispose();
     transferReference.dispose();
     super.dispose();
-  }
-
-  Future<void> openShift() async {
-    final amount = parseNominal(openingCash.text);
-    if (shiftBusy || amount == null || amount < 0) return;
-    setState(() => shiftBusy = true);
-    try {
-      final opened = await widget.api.openShift(amount, requestId());
-      if (!mounted) return;
-      setState(() {
-        shiftInfo = {'shift': opened};
-        openingCash.text = '200.000';
-      });
-      if (config != null) {
-        await secure.write(
-          cacheKey,
-          jsonEncode({'config': config, 'shiftInfo': shiftInfo}),
-        );
-      }
-    } on Failure catch (failure) {
-      try {
-        final current = await widget.api.currentShift();
-        final opened = current['shift'] as Json?;
-        if (opened?['cashier'] == widget.api.session?.user && mounted) {
-          setState(() {
-            shiftInfo = current;
-            error = null;
-          });
-          return;
-        }
-      } on Failure {
-        // Keep the original error when the follow-up status check also fails.
-      }
-      if (mounted) {
-        setState(() {
-          error = _shiftFailureText(failure);
-          shiftEndpointMissing = failure.code == 'not_found';
-        });
-      }
-    } finally {
-      if (mounted) setState(() => shiftBusy = false);
-    }
   }
 
   Future<void> checkout({Json? parking, int? vehicleCount}) async {
@@ -1314,18 +1276,11 @@ class _SalesPageState extends State<SalesPage> {
     if (!ownedShift) {
       final otherShift = shift != null && shift['status'] == 'open';
       return PageBody(
-        title: otherShift ? 'Shift berlangsung' : 'Buka shift',
+        title: otherShift ? 'Shift berlangsung' : 'Shift tutup',
         subtitle: widget.api.session?.station ?? 'Loket',
         showHeader: false,
         children: [
-          if (error != null)
-            Notice(
-              shiftEndpointMissing ? 'Server perlu dimulai ulang' : 'Shift',
-              shiftEndpointMissing
-                  ? 'Mulai ulang server lokal, lalu muat ulang aplikasi.'
-                  : error!,
-              kind: shiftEndpointMissing ? 'warning' : 'error',
-            ),
+          if (error != null) Notice('Status shift', error!, kind: 'warning'),
           if (otherShift)
             Notice(
               'Loket sedang digunakan',
@@ -1334,26 +1289,11 @@ class _SalesPageState extends State<SalesPage> {
             )
           else ...[
             const Notice(
-              'Hitung kas awal',
-              'Masukkan uang tunai yang ada di laci sebelum transaksi dimulai.',
-            ),
-            TextField(
-              controller: openingCash,
-              keyboardType: TextInputType.number,
-              inputFormatters: const [ThousandsSeparatorInputFormatter()],
-              decoration: const InputDecoration(
-                labelText: 'Kas di laci',
-                prefixText: 'Rp ',
-              ),
-              onChanged: (_) => setState(() {}),
+              'Buka shift untuk memulai transaksi.',
+              'Masukkan kas awal dari menu Akun.',
             ),
             const SizedBox(height: 12),
-            ActionButton(
-              shiftBusy ? 'Membuka shift…' : 'Buka shift',
-              shiftBusy || parseNominal(openingCash.text) == null
-                  ? null
-                  : openShift,
-            ),
+            ActionButton('Kelola shift', widget.onManageShift),
           ],
           if (error != null)
             ActionButton('Coba lagi', refresh, secondary: true),
@@ -1609,14 +1549,7 @@ class _SalesPageState extends State<SalesPage> {
         ),
       ),
       children: [
-        if (error != null)
-          Notice(
-            shiftEndpointMissing ? 'Server perlu dimulai ulang' : 'Shift',
-            shiftEndpointMissing
-                ? 'Mulai ulang server lokal, lalu muat ulang aplikasi.'
-                : error!,
-            kind: shiftEndpointMissing ? 'warning' : 'error',
-          ),
+        if (error != null) Notice('Status transaksi', error!, kind: 'warning'),
         if (loading) const LinearProgressIndicator(),
         if (error != null)
           ActionButton('Coba ulang koneksi', refresh, secondary: true),

@@ -501,7 +501,7 @@ class _WorkspaceState extends State<Workspace> {
           ];
     final pages = switch (role) {
       Role.loket => [
-        SalesPage(api),
+        SalesPage(api, active: tab == 0, onManageShift: () => select(2)),
         HistoryPage(api, activeKey: scrollKeys[1] ?? 0),
         AccountPage(api, widget.onLogout),
       ],

@@ -3426,12 +3426,6 @@ class OwnerMenu extends StatelessWidget {
           onTap: () => open(CorrectionsPage(api)),
         ),
         _OwnerMenuEntry(
-          icon: Icons.settings_outlined,
-          title: 'Pengaturan',
-          subtitle: 'Lokasi & cadangan',
-          onTap: () => open(SettingsPage(api)),
-        ),
-        _OwnerMenuEntry(
           icon: Icons.manage_search_rounded,
           title: 'Audit',
           subtitle: 'Aktivitas',
@@ -3439,8 +3433,8 @@ class OwnerMenu extends StatelessWidget {
         ),
         _OwnerMenuEntry(
           icon: Icons.person_outline_rounded,
-          title: 'Akun',
-          subtitle: 'Profil & akses',
+          title: 'Profil',
+          subtitle: 'Akun saya',
           onTap: () => open(
             Scaffold(
               body: AccountPage(
@@ -3626,11 +3620,18 @@ class _OwnerNotificationsPageState extends State<OwnerNotificationsPage> {
   }
 
   String _title(Json alert) {
+    if (alert['alertType'] == 'schedule_overdue') {
+      return 'Shift melewati jadwal';
+    }
     if (alert['closingVariance'] is int) return 'Selisih tutup shift';
     return 'Selisih buka shift';
   }
 
   String _details(Json alert) {
+    if (alert['alertType'] == 'schedule_overdue') {
+      final end = alert['scheduledEndAt'] as String?;
+      return 'Jadwal ${alert['scheduleName'] ?? 'shift'} selesai${end == null ? '' : ' ${timeWib(end)}'}';
+    }
     final variance =
         ((alert['closingVariance'] ?? alert['openingVariance']) as int? ?? 0)
             .abs();

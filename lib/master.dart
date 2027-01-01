@@ -39,7 +39,7 @@ class MasterPage extends StatelessWidget {
         _MasterEntry(
           icon: Icons.settings_outlined,
           title: 'Operasional',
-          subtitle: 'Lokasi, metode bayar & PIN shift',
+          subtitle: 'Lokasi, pembayaran & shift',
           onTap: () => open(SettingsPage(api)),
         ),
         _MasterEntry(
@@ -224,6 +224,8 @@ class _SettingsPageState extends State<SettingsPage> {
   Json? original;
   List<Json> parking = [];
   List<Json> stations = [];
+  List<Json> shiftSchedules = [];
+  List<Json> loketAccounts = [];
   List<String> methods = [];
   bool qrisAutoEnabled = false;
   List<Json> transferAccounts = [];
@@ -254,7 +256,47 @@ class _SettingsPageState extends State<SettingsPage> {
         .cast<Json>()
         .map((row) => Map<String, dynamic>.of(row))
         .toList();
+    shiftSchedules = ((data['shiftSchedules'] as List?) ?? [])
+        .cast<Json>()
+        .map((row) => Map<String, dynamic>.of(row))
+        .toList();
+    if (widget.section == 'Pengaturan operasional') {
+      try {
+        loketAccounts = (await widget.api.users())
+            .where((row) => row['role'] == 'loket' && row['active'] == true)
+            .toList();
+      } on Failure {
+        loketAccounts = [];
+      }
+    }
     return data;
+  }
+
+  Future<void> editShiftSchedule([Json? existing]) async {
+    final result = await showDialog<Json>(
+      context: context,
+      builder: (_) => ShiftScheduleDialog(
+        schedule: existing,
+        stations: stations
+            .where((row) => row['kind'] == 'loket' && row['active'] == true)
+            .toList(),
+        accounts: loketAccounts,
+      ),
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      final index = shiftSchedules.indexWhere(
+        (row) => row['id'] == result['id'],
+      );
+      if (index < 0) {
+        shiftSchedules = [...shiftSchedules, result];
+      } else {
+        shiftSchedules = [
+          for (var i = 0; i < shiftSchedules.length; i++)
+            if (i == index) result else shiftSchedules[i],
+        ];
+      }
+    });
   }
 
   @override
@@ -371,6 +413,66 @@ class _SettingsPageState extends State<SettingsPage> {
                             labelText: 'Maksimal selisih',
                             prefixText: 'Rp ',
                           ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Panel(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        title('Jadwal shift'),
+                        const Text(
+                          'Jadwal aktif menentukan siapa yang dapat membuka shift. Shift yang lewat jam selesai tetap bisa ditutup dan akan diberi notifikasi.',
+                          style: TextStyle(color: muted, fontSize: 13),
+                        ),
+                        const SizedBox(height: 8),
+                        if (shiftSchedules.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 8),
+                            child: Text(
+                              'Belum diatur. Pembukaan shift masih mengikuti aturan umum.',
+                              style: TextStyle(color: muted),
+                            ),
+                          )
+                        else
+                          for (final schedule in shiftSchedules)
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(schedule['name'] as String),
+                              subtitle: Text(
+                                '${schedule['startTime']}–${schedule['endTime']} · ${_shiftDaySummary(schedule['days'] as List)} · ${schedule['active'] == true ? 'Aktif' : 'Nonaktif'}',
+                              ),
+                              trailing: Wrap(
+                                spacing: 0,
+                                children: [
+                                  IconButton(
+                                    tooltip: 'Ubah jadwal',
+                                    onPressed: busy
+                                        ? null
+                                        : () => editShiftSchedule(schedule),
+                                    icon: const Icon(Icons.edit_outlined),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Hapus jadwal',
+                                    onPressed: busy
+                                        ? null
+                                        : () => setState(
+                                            () =>
+                                                shiftSchedules.remove(schedule),
+                                          ),
+                                    icon: const Icon(
+                                      Icons.delete_outline_rounded,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        OutlinedButton.icon(
+                          onPressed: busy ? null : () => editShiftSchedule(),
+                          icon: const Icon(Icons.add_rounded),
+                          label: const Text('Tambah jadwal'),
                         ),
                       ],
                     ),
@@ -706,6 +808,7 @@ class _SettingsPageState extends State<SettingsPage> {
         'cashVarianceTolerance': tolerance,
         'qrisAutoEnabled': qrisAutoEnabled,
         'transferAccounts': transferAccounts,
+        'shiftSchedules': shiftSchedules,
       });
       if (mounted) {
         setState(() {
@@ -762,6 +865,235 @@ class ConfigurationDialog extends StatefulWidget {
   final Json? row;
   @override
   State<ConfigurationDialog> createState() => _ConfigurationDialogState();
+}
+
+String _shiftDaySummary(List days) {
+  const labels = ['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min'];
+  if (days.length == 7) return 'Setiap hari';
+  return days
+      .whereType<int>()
+      .where((day) => day >= 1 && day <= 7)
+      .map((day) => labels[day - 1])
+      .join(', ');
+}
+
+class ShiftScheduleDialog extends StatefulWidget {
+  const ShiftScheduleDialog({
+    super.key,
+    this.schedule,
+    required this.stations,
+    required this.accounts,
+  });
+  final Json? schedule;
+  final List<Json> stations;
+  final List<Json> accounts;
+
+  @override
+  State<ShiftScheduleDialog> createState() => _ShiftScheduleDialogState();
+}
+
+class _ShiftScheduleDialogState extends State<ShiftScheduleDialog> {
+  late final name = TextEditingController(
+    text: widget.schedule?['name'] as String? ?? '',
+  );
+  late TimeOfDay starts = _parseTime(
+    widget.schedule?['startTime'] as String? ?? '08:00',
+  );
+  late TimeOfDay ends = _parseTime(
+    widget.schedule?['endTime'] as String? ?? '16:00',
+  );
+  late Set<int> days =
+      ((widget.schedule?['days'] as List?) ?? [1, 2, 3, 4, 5, 6, 7])
+          .whereType<int>()
+          .toSet();
+  late Set<String> stations = ((widget.schedule?['stations'] as List?) ?? [])
+      .whereType<String>()
+      .toSet();
+  late Set<String> users = ((widget.schedule?['users'] as List?) ?? [])
+      .whereType<String>()
+      .toSet();
+  late bool active = widget.schedule?['active'] as bool? ?? true;
+
+  static TimeOfDay _parseTime(String value) {
+    final parts = value.split(':');
+    return TimeOfDay(hour: int.parse(parts[0]), minute: int.parse(parts[1]));
+  }
+
+  static String _formatTime(TimeOfDay value) =>
+      '${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}';
+
+  @override
+  void dispose() {
+    name.dispose();
+    super.dispose();
+  }
+
+  Future<void> chooseTime(bool start) async {
+    final value = await showTimePicker(
+      context: context,
+      initialTime: start ? starts : ends,
+      helpText: start ? 'Jam mulai shift' : 'Jam selesai shift',
+    );
+    if (value == null || !mounted) return;
+    setState(() {
+      if (start) {
+        starts = value;
+      } else {
+        ends = value;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const weekdayLabels = ['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min'];
+    final valid =
+        name.text.trim().isNotEmpty &&
+        days.isNotEmpty &&
+        _formatTime(starts) != _formatTime(ends);
+    return AlertDialog(
+      title: Text(
+        widget.schedule == null ? 'Tambah jadwal shift' : 'Ubah jadwal shift',
+      ),
+      content: SizedBox(
+        width: 520,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: name,
+                maxLength: 50,
+                decoration: const InputDecoration(labelText: 'Nama shift'),
+                onChanged: (_) => setState(() {}),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => chooseTime(true),
+                      icon: const Icon(Icons.login_rounded),
+                      label: Text('Mulai ${_formatTime(starts)}'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => chooseTime(false),
+                      icon: const Icon(Icons.logout_rounded),
+                      label: Text('Selesai ${_formatTime(ends)}'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Hari aktif',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                children: [
+                  for (var day = 1; day <= 7; day++)
+                    FilterChip(
+                      label: Text(weekdayLabels[day - 1]),
+                      selected: days.contains(day),
+                      onSelected: (selected) => setState(() {
+                        if (selected) {
+                          days.add(day);
+                        } else {
+                          days.remove(day);
+                        }
+                      }),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Stasiun Loket',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const Text(
+                'Kosong berarti semua stasiun Loket.',
+                style: TextStyle(color: muted, fontSize: 12),
+              ),
+              for (final row in widget.stations)
+                CheckboxListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(row['name'] as String),
+                  value: stations.contains(row['name']),
+                  onChanged: (selected) => setState(() {
+                    final station = row['name'] as String;
+                    if (selected == true) {
+                      stations.add(station);
+                    } else {
+                      stations.remove(station);
+                    }
+                  }),
+                ),
+              const SizedBox(height: 8),
+              const Text(
+                'Akun Loket',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const Text(
+                'Kosong berarti semua akun Loket.',
+                style: TextStyle(color: muted, fontSize: 12),
+              ),
+              for (final row in widget.accounts)
+                CheckboxListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    row['display'] as String? ?? row['user'] as String,
+                  ),
+                  subtitle: Text(row['user'] as String),
+                  value: users.contains(row['user']),
+                  onChanged: (selected) => setState(() {
+                    final user = row['user'] as String;
+                    if (selected == true) {
+                      users.add(user);
+                    } else {
+                      users.remove(user);
+                    }
+                  }),
+                ),
+              SwitchListTile.adaptive(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Jadwal aktif'),
+                value: active,
+                onChanged: (value) => setState(() => active = value),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Batal'),
+        ),
+        FilledButton(
+          onPressed: valid
+              ? () => Navigator.pop(context, {
+                  'id': widget.schedule?['id'] as String? ?? requestId(),
+                  'name': name.text.trim(),
+                  'startTime': _formatTime(starts),
+                  'endTime': _formatTime(ends),
+                  'days': days.toList()..sort(),
+                  'stations': stations.toList()..sort(),
+                  'users': users.toList()..sort(),
+                  'active': active,
+                })
+              : null,
+          child: const Text('Simpan'),
+        ),
+      ],
+    );
+  }
 }
 
 class _ConfigurationDialogState extends State<ConfigurationDialog> {

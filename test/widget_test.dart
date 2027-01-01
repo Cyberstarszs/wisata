@@ -20,7 +20,7 @@ void main() {
     addTearDown(client.close);
     await tester.pumpWidget(WisataApp(client: client));
     await tester.pumpAndSettle();
-    expect(find.text('Masuk ke Wisata'), findsOneWidget);
+    expect(find.text('Masuk ke akun'), findsOneWidget);
     expect(find.widgetWithText(FilledButton, 'Masuk'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
