@@ -2689,7 +2689,7 @@ class TicketStore {
       };
       if (metric == null) return null;
       final configuredRole = configFor(row)?['role'];
-      if (configuredRole == null || configuredRole != metric) return null;
+      if (configuredRole != null && configuredRole != metric) return null;
       return metric;
     }
 
