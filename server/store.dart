@@ -3390,7 +3390,7 @@ class TicketStore {
         if (row['reidStatus'] == 'likely_same' &&
             bestMatch?['visitorKey'] != null) {
           row['visitorKey'] = bestMatch!['visitorKey'];
-          row['matchedVisitorKey'] = bestMatch!['visitorKey'];
+          row['matchedVisitorKey'] = bestMatch['visitorKey'];
         }
         row['imageQuality'] = imageQuality;
         row['matchPhotoCount'] = matchPhotoCount;
