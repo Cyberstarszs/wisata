@@ -14,6 +14,26 @@ String _cameraIdentity(Json row) {
   return row['source']?.toString().trim() ?? '';
 }
 
+String _cameraEventKey(Json row) => [
+  row['occurredAt']?.toString() ?? '',
+  row['eventType']?.toString().trim().toUpperCase() ?? '',
+  row['category']?.toString().trim().toUpperCase() ?? '',
+  row['direction']?.toString().trim().toUpperCase() ?? '',
+].join('|');
+
+List<Json> _uniqueCameraAlerts(Iterable<Json> rows) {
+  final byKey = <String, Json>{};
+  for (final row in rows) {
+    final key = _cameraEventKey(row);
+    final previous = byKey[key];
+    if (previous == null ||
+        (previous['deviceName'] == null && row['deviceName'] != null)) {
+      byKey[key] = row;
+    }
+  }
+  return byKey.values.toList();
+}
+
 class ApiError implements Exception {
   const ApiError(this.status, this.code, this.message);
   final int status;
@@ -104,18 +124,20 @@ class TicketStore {
               row['source']?.toString().trim().toLowerCase() != 'kamera pantai',
         )
         .toList();
-    _cameraAlerts = ((state['cameraAlerts'] as List?) ?? [])
-        .cast<Json>()
-        .where(
-          (row) =>
-              row['source']?.toString().trim().toLowerCase() != 'kamera pantai',
-        )
-        .map(
-          (row) => row['source'] == 'VIGI C320I'
-              ? <String, dynamic>{...row, 'source': _cameraIdentity(row)}
-              : row,
-        )
-        .toList();
+    _cameraAlerts = _uniqueCameraAlerts(
+      ((state['cameraAlerts'] as List?) ?? [])
+          .cast<Json>()
+          .where(
+            (row) =>
+                row['source']?.toString().trim().toLowerCase() !=
+                'kamera pantai',
+          )
+          .map(
+            (row) => row['source'] == 'VIGI C320I'
+                ? <String, dynamic>{...row, 'source': _cameraIdentity(row)}
+                : row,
+          ),
+    );
     _settings = {..._settings, ...((state['settings'] as Json?) ?? {})};
     _users = ((state['users'] as List?) ?? []).cast<Json>();
     _audit = ((state['audit'] as List?) ?? []).cast<Json>();
@@ -2555,7 +2577,6 @@ class TicketStore {
       );
       final eventId =
           '${cleanMac ?? cleanIp ?? source}|${parsedTime.toIso8601String()}|$cleanType|${raw['camera'] ?? ''}';
-      if (next.any((row) => row['id'] == eventId)) continue;
       final typeLower = cleanType.toLowerCase();
       final category = typeLower.contains('vehicle')
           ? 'Kendaraan'
@@ -2567,6 +2588,19 @@ class TicketStore {
           ? 'Garis'
           : 'Gerakan';
       final objectCount = raw['obj_num'];
+      final candidate = <String, dynamic>{
+        'occurredAt': parsedTime.toIso8601String(),
+        'eventType': cleanType,
+        'category': category,
+        if (raw['direction'] is String) 'direction': raw['direction'],
+      };
+      if (next.any(
+        (row) =>
+            row['id'] == eventId ||
+            _cameraEventKey(row) == _cameraEventKey(candidate),
+      )) {
+        continue;
+      }
       next.add({
         'id': eventId,
         'source': source,
