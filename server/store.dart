@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:image/image.dart' as img;
 
 import 'mysql_persistence.dart';
 
@@ -3215,6 +3218,42 @@ class TicketStore {
         continue;
       }
       final imagePath = _saveCameraImage(eventId, raw, input);
+      List<double>? fingerprint;
+      if (imagePath != null && (category == 'Orang' || category == 'Garis')) {
+        try {
+          fingerprint = _appearanceFingerprint(File(imagePath).readAsBytesSync());
+        } catch (_) {}
+      }
+      Json? bestMatch;
+      var bestSimilarity = 0.0;
+      if (fingerprint != null) {
+        for (final previous in next) {
+          if (previous['appearanceFingerprint'] is! List) continue;
+          final previousAt = DateTime.tryParse(previous['occurredAt']?.toString() ?? '');
+          if (previousAt == null ||
+              parsedTime.difference(previousAt).abs() > const Duration(hours: 12)) {
+            continue;
+          }
+          final similarity = _fingerprintSimilarity(
+            fingerprint,
+            previous['appearanceFingerprint'],
+          );
+          if (similarity > bestSimilarity) {
+            bestSimilarity = similarity;
+            bestMatch = previous;
+          }
+        }
+      }
+      final reidStatus = fingerprint == null
+          ? 'no_image'
+          : bestSimilarity >= 0.92
+          ? 'likely_same'
+          : bestSimilarity >= 0.82
+          ? 'uncertain'
+          : 'new';
+      final visitorKey = reidStatus == 'likely_same' && bestMatch?['visitorKey'] != null
+          ? bestMatch!['visitorKey'].toString()
+          : 'visitor-${eventId.hashCode.abs()}';
       next.add({
         'id': eventId,
         if (cleanTrackId != null) 'trackId': cleanTrackId,
@@ -3230,6 +3269,11 @@ class TicketStore {
         if (objectCount is int && objectCount >= 0 && objectCount <= 10000000)
           'objectCount': objectCount,
         if (cleanDirection != null) 'direction': cleanDirection,
+        'visitorKey': visitorKey,
+        'reidStatus': reidStatus,
+        if (fingerprint != null)
+          'reidSimilarity': double.parse(bestSimilarity.toStringAsFixed(4)),
+        if (fingerprint != null) 'appearanceFingerprint': fingerprint,
       });
       inserted++;
     }
@@ -3454,6 +3498,28 @@ class TicketStore {
     final unknownDirection = selectedEvents
         .where((row) => isLineCrossing(row) && directionFor(row) == null)
         .length;
+    final peopleEntryEvents = selectedEvents
+        .where(
+          (row) =>
+              metricFor(row) == 'people' &&
+              isLineCrossing(row) &&
+              directionFor(row) == 'in',
+        )
+        .toList();
+    final uniquePeopleEstimate = peopleEntryEvents
+        .map((row) => row['visitorKey']?.toString() ?? row['id']?.toString() ?? '')
+        .where((key) => key.isNotEmpty)
+        .toSet()
+        .length;
+    final repeatPeople = peopleEntryEvents
+        .where((row) => row['reidStatus'] == 'likely_same')
+        .length;
+    final uncertainPeople = peopleEntryEvents
+        .where((row) => row['reidStatus'] == 'uncertain')
+        .length;
+    final reidCheckedPeople = peopleEntryEvents
+        .where((row) => row['reidStatus'] != null && row['reidStatus'] != 'no_image')
+        .length;
     final paid = _tickets.where((row) {
       final at = DateTime.tryParse(
         (row['paidAt'] ?? row['createdAt'])?.toString() ?? '',
@@ -3597,7 +3663,8 @@ class TicketStore {
         for (final row in alerts.take(100))
           {
             for (final entry in row.entries)
-              if (entry.key != 'imagePath') entry.key: entry.value,
+              if (entry.key != 'imagePath' && entry.key != 'appearanceFingerprint')
+                entry.key: entry.value,
             'hasImage': row['imagePath'] is String,
             'cameraName': configFor(row)?['name'] ?? _cameraIdentity(row),
             'role': configFor(row)?['role'],
@@ -3605,6 +3672,10 @@ class TicketStore {
       ],
       'totals': {
         'people': peopleDetections,
+        'uniquePeopleEstimate': uniquePeopleEstimate,
+        'repeatPeople': repeatPeople,
+        'uncertainPeople': uncertainPeople,
+        'reidCheckedPeople': reidCheckedPeople,
         'vehicles': vehicleDetections,
         'peopleInArea': peopleInArea,
         'vehiclesInArea': vehiclesInArea,
@@ -3638,3 +3709,46 @@ class TicketStore {
     await _persistence?.close();
   }
 }
+List<double>? _appearanceFingerprint(List<int> bytes) {
+  try {
+    final decoded = img.decodeImage(Uint8List.fromList(bytes));
+    if (decoded == null || decoded.width < 32 || decoded.height < 32) return null;
+    // Alarm snapshots usually place the detected person near the centre.
+    // Use the central body region and ignore the outer background.
+    final x0 = (decoded.width * 0.32).floor();
+    final x1 = (decoded.width * 0.68).ceil();
+    final y0 = (decoded.height * 0.12).floor();
+    final y1 = (decoded.height * 0.94).ceil();
+    // Three horizontal body bands, each with a 4x4x4 RGB histogram.
+    final vector = List<double>.filled(3 * 64, 0);
+    var samples = 0;
+    for (var y = y0; y < y1; y += 3) {
+      final band = min(2, ((y - y0) * 3 / max(1, y1 - y0)).floor());
+      for (var x = x0; x < x1; x += 3) {
+        final pixel = decoded.getPixel(x, y);
+        final r = min(3, (pixel.r.toInt() * 4) ~/ 256);
+        final g = min(3, (pixel.g.toInt() * 4) ~/ 256);
+        final b = min(3, (pixel.b.toInt() * 4) ~/ 256);
+        vector[band * 64 + r * 16 + g * 4 + b] += 1;
+        samples++;
+      }
+    }
+    if (samples < 100) return null;
+    final norm = sqrt(vector.fold<double>(0, (sum, v) => sum + v * v));
+    if (norm == 0) return null;
+    return [for (final v in vector) double.parse((v / norm).toStringAsFixed(6))];
+  } catch (_) {
+    return null;
+  }
+}
+
+double _fingerprintSimilarity(Object? a, Object? b) {
+  if (a is! List || b is! List || a.length != b.length || a.isEmpty) return 0;
+  var dot = 0.0;
+  for (var i = 0; i < a.length; i++) {
+    dot += (a[i] as num).toDouble() * (b[i] as num).toDouble();
+  }
+  return dot.clamp(0, 1).toDouble();
+}
+
+

@@ -1949,6 +1949,11 @@ class _CameraOverviewState extends State<CameraOverview> {
                 Icons.people_outline_rounded,
               ),
               (
+                'Pengunjung unik (perkiraan)',
+                '${totals['uniquePeopleEstimate'] ?? 0}',
+                Icons.person_search_outlined,
+              ),
+              (
                 'Kendaraan masuk',
                 '${totals['vehicles'] ?? 0}',
                 Icons.directions_car_outlined,
@@ -1989,7 +1994,7 @@ class _CameraOverviewState extends State<CameraOverview> {
         Padding(
           padding: EdgeInsets.only(top: 7, bottom: 4),
           child: Text(
-            'Masuk dihitung dari Line Crossing berarah masuk. Deteksi area: orang ${totals['peopleInArea'] ?? 0}, kendaraan ${totals['vehiclesInArea'] ?? 0}. Arah belum diketahui: ${totals['unknownDirection'] ?? 0} event. Perkiraan lintasan, bukan orang unik.',
+            'Masuk dihitung dari Line Crossing berarah masuk. Deteksi area: orang ${totals['peopleInArea'] ?? 0}, kendaraan ${totals['vehiclesInArea'] ?? 0}. Arah belum diketahui: ${totals['unknownDirection'] ?? 0} event. Orang masuk adalah total lintasan. Pengunjung unik diperkirakan dari kemiripan penampilan foto deteksi tanpa pengenalan wajah: kemungkinan orang sama ${totals['repeatPeople'] ?? 0}, ragu-ragu ${totals['uncertainPeople'] ?? 0}, terperiksa foto ${totals['reidCheckedPeople'] ?? 0}.',
             style: const TextStyle(color: muted, fontSize: 12),
           ),
         ),
@@ -2042,7 +2047,7 @@ class _CameraOverviewState extends State<CameraOverview> {
                               ),
                             ),
                             Text(
-                              '${alerts[i]['eventType'] ?? ''}${alerts[i]['direction'] == null ? (alerts[i]['category'] == 'Garis' ? ' · Arah belum diketahui' : '') : ' · ${_cameraDirectionLabel(alerts[i]['direction'])}'}${alerts[i]['objectCount'] is int ? ' · ${alerts[i]['objectCount']} objek' : ''}${alerts[i]['trackId'] != null ? ' · Track ${alerts[i]['trackId']}' : ''}',
+                              '${alerts[i]['eventType'] ?? ''}${alerts[i]['direction'] == null ? (alerts[i]['category'] == 'Garis' ? ' · Arah belum diketahui' : '') : ' · ${_cameraDirectionLabel(alerts[i]['direction'])}'}${alerts[i]['objectCount'] is int ? ' · ${alerts[i]['objectCount']} objek' : ''}${alerts[i]['trackId'] != null ? ' · Track ${alerts[i]['trackId']}' : ''}${alerts[i]['reidStatus'] == 'likely_same' ? ' · Kemungkinan orang yang sama' : alerts[i]['reidStatus'] == 'uncertain' ? ' · Kemiripan ragu-ragu' : alerts[i]['reidStatus'] == 'new' ? ' · Orang baru' : ''}${alerts[i]['reidSimilarity'] is num ? ' · Mirip ${((alerts[i]['reidSimilarity'] as num) * 100).round()}%' : ''}',
                               style: const TextStyle(
                                 color: muted,
                                 fontSize: 12,

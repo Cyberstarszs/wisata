@@ -8,3 +8,4 @@ environment:
 dependencies:
   cryptography: ^2.9.0
   mysql1: ^0.23.0
+  image: ^4.5.4
