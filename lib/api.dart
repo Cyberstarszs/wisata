@@ -377,7 +377,11 @@ class Api {
       );
       serverOffline = false;
       _offlineReauthPassword = null;
-      await _preferences.write(_reconnectPasswordKey(user), password);
+      // Web cannot use offline re-authentication. Keep browser login on the
+      // successful API response path instead of waiting for secure storage.
+      if (!kIsWeb) {
+        await _preferences.write(_reconnectPasswordKey(user), password);
+      }
       unawaited(_rememberOfflineLogin(password, session!));
       unawaited(history().catchError((_) => <Ticket>[]));
       return session!;

@@ -125,6 +125,13 @@ class _LoginPageState extends State<LoginPage> {
           error = failure.message;
         });
       }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          error = 'Coba lagi.';
+        });
+      }
     }
   }
 
