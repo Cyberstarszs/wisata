@@ -3088,17 +3088,44 @@ class TicketStore {
       final clean = encoded.contains(',')
           ? encoded.substring(encoded.indexOf(',') + 1)
           : encoded;
-      final bytes = base64Decode(clean);
+      var bytes = base64Decode(clean);
       if (bytes.length < 100 || bytes.length > 5000000) return null;
+      try {
+        final decoded = img.decodeImage(Uint8List.fromList(bytes));
+        if (decoded != null) {
+          final resized = decoded.width > 1280
+              ? img.copyResize(decoded, width: 1280)
+              : decoded;
+          bytes = img.encodeJpg(resized, quality: 75);
+        }
+      } catch (_) {}
       final dir = Directory('${_dataDirectory.path}/camera-images')
         ..createSync(recursive: true);
+      var hash = 0;
+      for (final byte in bytes) {
+        hash = ((hash * 31) + byte) & 0x7fffffff;
+      }
       final safe = eventId.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
-      final file = File('${dir.path}/$safe.jpg');
+      final file = File('${dir.path}/$safe-$hash.jpg');
       if (!file.existsSync()) file.writeAsBytesSync(bytes, flush: true);
+      _cleanupCameraImages();
       return file.path;
     } catch (_) {
       return null;
     }
+  }
+
+  void _cleanupCameraImages() {
+    try {
+      final dir = Directory('${_dataDirectory.path}/camera-images');
+      if (!dir.existsSync()) return;
+      final cutoff = DateTime.now().subtract(const Duration(days: 365));
+      for (final entity in dir.listSync()) {
+        if (entity is File && entity.lastModifiedSync().isBefore(cutoff)) {
+          entity.deleteSync();
+        }
+      }
+    } catch (_) {}
   }
 
   File? cameraImageFile(String eventId) {
