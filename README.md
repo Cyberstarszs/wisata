@@ -146,6 +146,44 @@ dalam periode. Nilai `0` berarti sumber benar-benar mengirim nol; `—` berarti
 tidak ada interval yang diterima dalam periode. Pada tampilan hari ini, data
 lebih dari 30 menit ditandai lama.
 
+### Alarm VIGI, arah, dan uji lapangan
+
+Alur yang dijalankan kode: (1) kamera mendeteksi, (2) kamera mengirim event ke
+`POST /api/camera/alarm/<token>`, (3) server memeriksa token, mencegah event
+duplikat, menyimpan event dan foto bila ada, lalu (4) menu CCTV memasangkan
+event dengan peran kamera dan menghitung objek serta arah.
+
+Parser saat ini membaca `device_name`, `event_list`, `event_type`, `dateTime`,
+`obj_num`, dan `direction`; nomor track dicari dari beberapa nama kunci seperti
+`track_id` dan `object_id`. Gambar opsional dibaca dari nilai base64 pada
+`image`, `image_data`, `snapshot`, atau alias yang dikenali parser, lalu
+disimpan di direktori data server `camera-images`. Lampiran gambar dan track
+tetap bergantung pada field yang benar-benar dikirim kamera.
+
+Line Crossing dipasangkan ke peran kamera Manusia atau Kendaraan. Hanya event
+Line Crossing dengan arah eksplisit `in`/`masuk`/`entry` atau
+`out`/`keluar`/`exit` yang masuk hitungan arah. Arah yang hilang atau tidak
+dikenali tampil sebagai belum diketahui dan tidak menambah hitungan masuk.
+`obj_num` dipakai sebagai jumlah objek bila berupa bilangan non-negatif. Bila
+field itu tidak ada, satu event Line Crossing unik dihitung sebagai satu
+lintasan; karena itu satu event gabungan beberapa orang tanpa `obj_num` bisa
+terhitung kurang. Deteksi Human/Vehicle biasa dicatat terpisah sebagai objek
+di area dan tidak dianggap sebagai orang masuk.
+
+Menu CCTV Owner menyediakan uji yang disimpan di server: pilih skenario dan
+kamera, mulai sebelum percobaan, lalu tekan “Selesai & hitung” setelah event
+terkirim. Hasil menghitung Line Crossing masuk selama rentang uji, termasuk
+`obj_num` bila tersedia. Catatan memuat target, hasil, selisih, waktu, kamera,
+dan catatan penguji. Riwayat dibatasi 200 uji terakhir. Uji ini menguji alur
+aplikasi dan event yang diterima; kelulusan akurasi kamera tetap perlu
+dibuktikan di lokasi.
+
+Sampel lokal yang tersedia hanya fixture API pada `test/ticket_flow_test.dart`
+(`Human Detection`, `dateTime`, `track_id`, dan `obj_num`). Backup data lokal
+yang diperiksa tidak memuat payload alarm mentah maupun contoh Line Crossing.
+Jadi field arah, track, jumlah objek, dan Attach Image dari kamera nyata belum
+bisa dipastikan dari capture VIGI pada repo ini.
+
 ### Stream live
 
 Halaman Owner menyediakan dua slot stream opsional. Isi URL stream di proses

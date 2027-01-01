@@ -542,6 +542,33 @@ class Api {
               as List)
           .cast<Json>();
 
+  Future<List<Json>> cameraTestRuns() async =>
+      ((await _send('camera/tests') as Json)['runs'] as List).cast<Json>();
+
+  Future<Json> startCameraTest({
+    required String name,
+    required String source,
+    required int target,
+    String note = '',
+  }) async =>
+      await _send(
+            'camera/tests/start',
+            body: {
+              'name': name,
+              'source': source,
+              'target': target,
+              'note': note,
+            },
+          )
+          as Json;
+
+  Future<Json> finishCameraTest(String id, {String note = ''}) async =>
+      await _send('camera/tests/finish', body: {'id': id, 'note': note})
+          as Json;
+
+  Future<Json> cancelCameraTest(String id) async =>
+      await _send('camera/tests/cancel', body: {'id': id}) as Json;
+
   Future<Json> currentShift() async => await _send('shifts/current') as Json;
 
   Future<Json> openShift(int openingCash, String id) async =>

@@ -702,6 +702,22 @@ class Service {
       require('owner');
       return store.saveCameraSources(await _body(req), session.user);
     }
+    if (method == 'GET' && path == '/api/camera/tests') {
+      require('owner');
+      return {'runs': store.cameraTestRuns()};
+    }
+    if (method == 'POST' && path == '/api/camera/tests/start') {
+      require('owner');
+      return store.startCameraTest(await _body(req), session.user);
+    }
+    if (method == 'POST' && path == '/api/camera/tests/finish') {
+      require('owner');
+      return store.finishCameraTest(await _body(req), session.user);
+    }
+    if (method == 'POST' && path == '/api/camera/tests/cancel') {
+      require('owner');
+      return store.cancelCameraTest(await _body(req), session.user);
+    }
     if (method == 'GET' && path == '/api/settings/history') {
       require('owner');
       return store.tariffHistory();

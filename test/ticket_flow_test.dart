@@ -91,6 +91,8 @@ void main() {
       expect((await app.get('/api/history', loket)).statusCode, 403);
       expect((await app.get('/api/shifts/alerts', pintu)).statusCode, 403);
       expect((await app.get('/api/camera/summary', pintu)).statusCode, 403);
+      expect((await app.get('/api/camera/tests', loket)).statusCode, 403);
+      expect((await app.get('/api/camera/tests', pintu)).statusCode, 403);
       expect(
         (await app.post('/api/settings', const {}, loket)).statusCode,
         403,
@@ -412,7 +414,7 @@ void main() {
     expect(removed.body, contains('category_in_use'));
   });
 
-  test('event kamera memakai track ID dan peran sumber saat diringkas', () async {
+  test('deteksi area terpisah dari Line Crossing dan memakai obj_num', () async {
     final owner = await app.login('owner', 'owner-test-password-2027');
     final source = await app.post('/api/camera/sources', {
       'sources': [
@@ -421,7 +423,6 @@ void main() {
           'name': 'Gerbang pengunjung',
           'location': 'Pintu masuk',
           'role': 'people',
-          'direction': 'in',
           'activeFrom': 0,
           'activeUntil': 24,
         },
@@ -436,24 +437,162 @@ void main() {
       '/api/camera/alarm/test-camera-token-for-api-integration-2027',
       {
         'device_name': 'VIGI-C320I-GERBANG',
+        'mac': 'AA:BB:CC:11:22:33',
         'event_list': [
           {
             'event_type': 'Human Detection',
             'dateTime': vigiTime,
             'track_id': 'track-42',
+            'obj_num': 2,
+          },
+          {
+            'event_type': 'Line Crossing',
+            'dateTime': vigiTime,
+            'track_id': 'track-cross-in',
+            'obj_num': 2,
+            'direction': 'in',
+          },
+          {
+            'event_type': 'Line Crossing',
+            'dateTime': vigiTime,
+            'track_id': 'track-cross-unknown',
             'obj_num': 1,
+          },
+          {
+            'event_type': 'Line Crossing',
+            'dateTime': vigiTime,
+            'track_id': 'track-cross-out',
+            'obj_num': 3,
+            'direction': 'out',
           },
         ],
       },
     );
     expect(alarm.statusCode, 200, reason: alarm.body);
+    final aliasDuplicate = await app.postPublic(
+      '/api/camera/alarm/test-camera-token-for-api-integration-2027',
+      {
+        'device_name': 'Alias kamera',
+        'mac': 'AA:BB:CC:11:22:33',
+        'event_list': [
+          {
+            'event_type': 'Line Crossing',
+            'dateTime': vigiTime,
+            'track_id': 'track-cross-in',
+            'obj_num': 2,
+            'direction': 'in',
+          },
+        ],
+      },
+    );
+    expect(aliasDuplicate.statusCode, 200, reason: aliasDuplicate.body);
+    expect((jsonDecode(aliasDuplicate.body) as Map)['accepted'], 0);
+    final otherCamera = await app.postPublic(
+      '/api/camera/alarm/test-camera-token-for-api-integration-2027',
+      {
+        'device_name': 'Kamera parkir',
+        'mac': 'FF:EE:DD:44:55:66',
+        'event_list': [
+          {
+            'event_type': 'Line Crossing',
+            'dateTime': vigiTime,
+            'track_id': 'track-cross-in',
+            'obj_num': 2,
+            'direction': 'in',
+          },
+        ],
+      },
+    );
+    expect(otherCamera.statusCode, 200, reason: otherCamera.body);
+    expect((jsonDecode(otherCamera.body) as Map)['accepted'], 1);
     final summary = await app.get('/api/camera/summary?period=today', owner);
     expect(summary.statusCode, 200, reason: summary.body);
     final data = jsonDecode(summary.body) as Map<String, dynamic>;
-    expect((data['totals'] as Map)['people'], 1, reason: summary.body);
+    expect((data['totals'] as Map)['people'], 2, reason: summary.body);
+    expect((data['totals'] as Map)['peopleInArea'], 2);
+    expect((data['totals'] as Map)['unknownDirection'], 1);
+    expect((data['totals'] as Map)['peopleOut'], 3);
     expect((data['totals'] as Map)['vehicles'], 0);
-    expect((data['alerts'] as List).single['trackId'], 'track-42');
-    expect((data['alerts'] as List).single['cameraName'], 'Gerbang pengunjung');
+    final alerts = (data['alerts'] as List).cast<Map>();
+    expect(alerts.any((row) => row['trackId'] == 'track-42'), isTrue);
+    expect(alerts.where((row) => row['category'] == 'Garis').length, 4);
+    expect(
+      alerts.any((row) => row['cameraName'] == 'Gerbang pengunjung'),
+      isTrue,
+    );
+  });
+
+  test('uji lapangan disimpan dan hanya menghitung crossing masuk', () async {
+    final owner = await app.login('owner', 'owner-test-password-2027');
+    final configured = await app.post('/api/camera/sources', {
+      'sources': [
+        {
+          'source': 'VIGI-UJI',
+          'name': 'Kamera uji',
+          'location': 'Pintu masuk',
+          'role': 'people',
+          'activeFrom': 0,
+          'activeUntil': 24,
+        },
+      ],
+    }, owner);
+    expect(configured.statusCode, 200, reason: configured.body);
+    final started = await app.post('/api/camera/tests/start', {
+      'name': '2 orang melewati garis',
+      'source': 'VIGI-UJI',
+      'target': 2,
+      'note': 'Uji API',
+    }, owner);
+    expect(started.statusCode, 200, reason: started.body);
+    await Future<void>.delayed(const Duration(seconds: 1));
+    final nowWib = DateTime.now().toUtc().add(const Duration(hours: 7));
+    final eventTime =
+        '${nowWib.year.toString().padLeft(4, '0')}-${nowWib.month.toString().padLeft(2, '0')}-${nowWib.day.toString().padLeft(2, '0')} '
+        '${nowWib.hour.toString().padLeft(2, '0')}:${nowWib.minute.toString().padLeft(2, '0')}:${nowWib.second.toString().padLeft(2, '0')}';
+    final alarm = await app.postPublic(
+      '/api/camera/alarm/test-camera-token-for-api-integration-2027',
+      {
+        'device_name': 'VIGI-UJI',
+        'event_list': [
+          {
+            'event_type': 'Human Detection',
+            'dateTime': eventTime,
+            'track_id': 'stationary-track',
+            'obj_num': 1,
+          },
+          {
+            'event_type': 'Line Crossing',
+            'dateTime': eventTime,
+            'track_id': 'crossing-track',
+            'obj_num': 2,
+            'direction': 'in',
+          },
+          {
+            'event_type': 'Line Crossing',
+            'dateTime': eventTime,
+            'track_id': 'unknown-track',
+            'obj_num': 9,
+          },
+          {
+            'event_type': 'Line Crossing',
+            'dateTime': eventTime,
+            'track_id': 'out-track',
+            'obj_num': 4,
+            'direction': 'out',
+          },
+        ],
+      },
+    );
+    expect(alarm.statusCode, 200, reason: alarm.body);
+    final finished = await app.post('/api/camera/tests/finish', {
+      'id': (jsonDecode(started.body) as Map)['id'],
+    }, owner);
+    expect(finished.statusCode, 200, reason: finished.body);
+    final result = jsonDecode(finished.body) as Map<String, dynamic>;
+    expect(result['result'], 2);
+    expect(result['difference'], 0);
+    final runs = await app.get('/api/camera/tests', owner);
+    expect((jsonDecode(runs.body) as Map)['runs'], hasLength(1));
   });
 }
 

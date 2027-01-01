@@ -1688,6 +1688,17 @@ String _cameraAlertTime(Object? value) {
   return '$day/$month $hour:$minute';
 }
 
+String _cameraDirectionLabel(Object? value) {
+  final direction = value?.toString().trim().toLowerCase();
+  if (direction == 'in' || direction == 'masuk' || direction == 'entry') {
+    return 'Masuk';
+  }
+  if (direction == 'out' || direction == 'keluar' || direction == 'exit') {
+    return 'Keluar';
+  }
+  return 'Arah belum diketahui';
+}
+
 class CameraOverview extends StatefulWidget {
   const CameraOverview(this.api, {super.key, this.initialPeriod = 'today'});
   final Api api;
@@ -1740,6 +1751,7 @@ class _CameraOverviewState extends State<CameraOverview> {
         'comparison': result['comparison'],
         'trend': result['trend'],
         'busiest': result['busiest'],
+        'testRuns': result['testRuns'],
       });
       if (mounted) {
         if (signature != dataSignature || loading || error != null) {
@@ -1932,12 +1944,12 @@ class _CameraOverviewState extends State<CameraOverview> {
             final width = (box.maxWidth - (columns - 1) * gap) / columns;
             final metrics = <(String, String, IconData)>[
               (
-                'Orang terdeteksi',
+                'Orang masuk',
                 '${totals['people'] ?? 0}',
                 Icons.people_outline_rounded,
               ),
               (
-                'Kendaraan terdeteksi',
+                'Kendaraan masuk',
                 '${totals['vehicles'] ?? 0}',
                 Icons.directions_car_outlined,
               ),
@@ -1974,11 +1986,11 @@ class _CameraOverviewState extends State<CameraOverview> {
             );
           },
         ),
-        const Padding(
+        Padding(
           padding: EdgeInsets.only(top: 7, bottom: 4),
           child: Text(
-            'Deteksi adalah perkiraan lintasan, bukan pengunjung unik.',
-            style: TextStyle(color: muted, fontSize: 12),
+            'Masuk dihitung dari Line Crossing berarah masuk. Deteksi area: orang ${totals['peopleInArea'] ?? 0}, kendaraan ${totals['vehiclesInArea'] ?? 0}. Arah belum diketahui: ${totals['unknownDirection'] ?? 0} event. Perkiraan lintasan, bukan orang unik.',
+            style: const TextStyle(color: muted, fontSize: 12),
           ),
         ),
         const SizedBox(height: 12),
@@ -2030,7 +2042,7 @@ class _CameraOverviewState extends State<CameraOverview> {
                               ),
                             ),
                             Text(
-                              '${alerts[i]['eventType'] ?? ''}${alerts[i]['trackId'] != null ? ' · Track ${alerts[i]['trackId']}' : ''}',
+                              '${alerts[i]['eventType'] ?? ''}${alerts[i]['direction'] == null ? (alerts[i]['category'] == 'Garis' ? ' · Arah belum diketahui' : '') : ' · ${_cameraDirectionLabel(alerts[i]['direction'])}'}${alerts[i]['objectCount'] is int ? ' · ${alerts[i]['objectCount']} objek' : ''}${alerts[i]['trackId'] != null ? ' · Track ${alerts[i]['trackId']}' : ''}',
                               style: const TextStyle(
                                 color: muted,
                                 fontSize: 12,
@@ -2131,6 +2143,14 @@ class _CameraOverviewState extends State<CameraOverview> {
             _CameraBiSource(camera: camera),
             const SizedBox(height: 8),
           ],
+        const SizedBox(height: 12),
+        title('Uji lapangan'),
+        _CameraFieldTestPanel(
+          api: widget.api,
+          cameras: cameras,
+          runs: (value['testRuns'] as List? ?? const []).cast<Json>(),
+          onChanged: () => refresh(),
+        ),
         if (streams.isNotEmpty) ...[
           const SizedBox(height: 14),
           title('Live'),
@@ -2156,6 +2176,363 @@ class _CameraOverviewState extends State<CameraOverview> {
       refresh();
     }
   }
+}
+
+class _CameraFieldTestPanel extends StatefulWidget {
+  const _CameraFieldTestPanel({
+    required this.api,
+    required this.cameras,
+    required this.runs,
+    required this.onChanged,
+  });
+  final Api api;
+  final List<Json> cameras;
+  final List<Json> runs;
+  final Future<void> Function() onChanged;
+
+  @override
+  State<_CameraFieldTestPanel> createState() => _CameraFieldTestPanelState();
+}
+
+class _CameraFieldTestPanelState extends State<_CameraFieldTestPanel> {
+  bool busy = false;
+
+  Json? get activeRun =>
+      widget.runs.where((row) => row['finishedAt'] == null).firstOrNull;
+
+  Future<void> start() async {
+    if (busy || widget.cameras.isEmpty) return;
+    final setup = await showDialog<Json>(
+      context: context,
+      builder: (_) => _CameraFieldTestSetup(widget.cameras),
+    );
+    if (setup == null) return;
+    setState(() => busy = true);
+    try {
+      await widget.api.startCameraTest(
+        name: setup['name'] as String,
+        source: setup['source'] as String,
+        target: setup['target'] as int,
+        note: setup['note'] as String? ?? '',
+      );
+      await widget.onChanged();
+    } on Failure catch (e) {
+      if (mounted) _showMessage(e.message);
+    } catch (_) {
+      if (mounted) _showMessage('Uji tidak dapat dimulai.');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> finish(Json run) async {
+    if (busy) return;
+    setState(() => busy = true);
+    try {
+      final result = await widget.api.finishCameraTest(run['id'] as String);
+      await widget.onChanged();
+      if (mounted) {
+        final delta = result['difference'] as int? ?? 0;
+        _showMessage(
+          'Uji selesai · hasil ${result['result']} · selisih ${delta > 0 ? '+' : ''}$delta',
+        );
+      }
+    } on Failure catch (e) {
+      if (mounted) _showMessage(e.message);
+    } catch (_) {
+      if (mounted) _showMessage('Hasil uji tidak dapat disimpan.');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> cancel(Json run) async {
+    if (busy) return;
+    setState(() => busy = true);
+    try {
+      await widget.api.cancelCameraTest(run['id'] as String);
+      await widget.onChanged();
+    } on Failure catch (e) {
+      if (mounted) _showMessage(e.message);
+    } catch (_) {
+      if (mounted) _showMessage('Uji tidak dapat dibatalkan.');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  void _showMessage(String message) => ScaffoldMessenger.of(
+    context,
+  ).showSnackBar(SnackBar(content: Text(message)));
+
+  String _time(Object? raw) {
+    final parsed = raw is String ? DateTime.tryParse(raw)?.toLocal() : null;
+    if (parsed == null) return '—';
+    final date =
+        '${parsed.day.toString().padLeft(2, '0')}/${parsed.month.toString().padLeft(2, '0')}';
+    final time =
+        '${parsed.hour.toString().padLeft(2, '0')}:${parsed.minute.toString().padLeft(2, '0')}:${parsed.second.toString().padLeft(2, '0')}';
+    return '$date $time';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final run = activeRun;
+    final history = widget.runs
+        .where((row) => row['finishedAt'] != null)
+        .toList()
+        .reversed
+        .take(20)
+        .toList();
+    return Panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (run != null) ...[
+            Text(
+              run['name'] as String? ?? 'Uji berjalan',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              'Target ${run['target']} · ${run['source']} · mulai ${_time(run['startedAt'])}',
+              style: const TextStyle(color: muted, fontSize: 12),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.tonalIcon(
+              onPressed: busy ? null : () => finish(run),
+              icon: busy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.stop_circle_outlined),
+              label: const Text('Selesai & hitung'),
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: busy ? null : () => cancel(run),
+                child: const Text('Batalkan uji'),
+              ),
+            ),
+          ] else ...[
+            const Text(
+              'Mulai uji sebelum melintas. Hasil dihitung dari event masuk yang diterima selama uji.',
+              style: TextStyle(color: muted, fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: busy || widget.cameras.isEmpty ? null : start,
+                icon: busy
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.play_arrow_rounded),
+                label: const Text('Mulai uji'),
+              ),
+            ),
+          ],
+          if (history.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            const Divider(),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Table(
+                defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+                columnWidths: const {
+                  0: FixedColumnWidth(210),
+                  1: FixedColumnWidth(62),
+                  2: FixedColumnWidth(66),
+                  3: FixedColumnWidth(62),
+                  4: FixedColumnWidth(142),
+                  5: FixedColumnWidth(170),
+                },
+                children: [
+                  const TableRow(
+                    children: [
+                      _TestTableCell('Uji', header: true),
+                      _TestTableCell('Target', header: true),
+                      _TestTableCell('Hasil', header: true),
+                      _TestTableCell('Selisih', header: true),
+                      _TestTableCell('Mulai–selesai', header: true),
+                      _TestTableCell('Catatan', header: true),
+                    ],
+                  ),
+                  for (final item in history)
+                    TableRow(
+                      children: [
+                        _TestTableCell('${item['name']}\n${item['source']}'),
+                        _TestTableCell('${item['target']}'),
+                        _TestTableCell(
+                          item['status'] == 'cancelled'
+                              ? 'Batal'
+                              : '${item['result']}',
+                        ),
+                        _TestTableCell(
+                          item['status'] == 'cancelled'
+                              ? '—'
+                              : '${(item['difference'] as int? ?? 0) > 0 ? '+' : ''}${item['difference'] ?? 0}',
+                        ),
+                        _TestTableCell(
+                          '${_time(item['startedAt'])}\n${_time(item['finishedAt'])}',
+                        ),
+                        _TestTableCell(
+                          (item['note'] as String?)?.isEmpty == true
+                              ? '—'
+                              : item['note'] as String? ?? '—',
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          ] else
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text(
+                'Belum ada hasil uji.',
+                style: TextStyle(color: muted, fontSize: 12),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TestTableCell extends StatelessWidget {
+  const _TestTableCell(this.text, {this.header = false});
+  final String text;
+  final bool header;
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+    child: Text(
+      text,
+      style: TextStyle(
+        fontSize: 11,
+        fontWeight: header ? FontWeight.w700 : FontWeight.w500,
+        color: header ? ink : muted,
+      ),
+    ),
+  );
+}
+
+class _CameraFieldTestSetup extends StatefulWidget {
+  const _CameraFieldTestSetup(this.cameras);
+  final List<Json> cameras;
+  @override
+  State<_CameraFieldTestSetup> createState() => _CameraFieldTestSetupState();
+}
+
+class _CameraFieldTestSetupState extends State<_CameraFieldTestSetup> {
+  static const scenarios = <(String, int)>[
+    ('10 orang satu per satu', 10),
+    ('2 orang melewati garis', 2),
+    ('1 orang diam sebelum garis', 0),
+    ('Orang keluar', 0),
+    ('Bersamaan 2 orang', 2),
+    ('Bersamaan 3 orang', 3),
+    ('Bersamaan 4 orang', 4),
+    ('Uji batas berikutnya', 5),
+  ];
+  late String name = scenarios.first.$1;
+  late String source = widget.cameras.first['source'] as String;
+  late final TextEditingController target = TextEditingController(
+    text: '${scenarios.first.$2}',
+  );
+  late final TextEditingController note = TextEditingController();
+
+  @override
+  void dispose() {
+    target.dispose();
+    note.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Mulai uji lapangan'),
+    content: SizedBox(
+      width: 430,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DropdownButtonFormField<String>(
+              initialValue: name,
+              decoration: const InputDecoration(labelText: 'Skenario'),
+              items: [
+                for (final item in scenarios)
+                  DropdownMenuItem(value: item.$1, child: Text(item.$1)),
+              ],
+              onChanged: (value) {
+                if (value == null) return;
+                setState(() {
+                  name = value;
+                  target.text =
+                      '${scenarios.firstWhere((item) => item.$1 == value).$2}';
+                });
+              },
+            ),
+            DropdownButtonFormField<String>(
+              initialValue: source,
+              decoration: const InputDecoration(labelText: 'Kamera'),
+              items: [
+                for (final camera in widget.cameras)
+                  DropdownMenuItem(
+                    value: camera['source'] as String,
+                    child: Text(
+                      '${camera['name']} · ${camera['role'] == 'people' ? 'Manusia' : 'Kendaraan'}',
+                    ),
+                  ),
+              ],
+              onChanged: (value) {
+                if (value != null) setState(() => source = value);
+              },
+            ),
+            TextField(
+              controller: target,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: const InputDecoration(labelText: 'Target objek'),
+            ),
+            TextField(
+              controller: note,
+              maxLines: 2,
+              maxLength: 240,
+              decoration: const InputDecoration(labelText: 'Catatan'),
+            ),
+          ],
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Batal'),
+      ),
+      FilledButton(
+        onPressed: () {
+          final value = int.tryParse(target.text);
+          if (value == null) return;
+          Navigator.pop(context, {
+            'name': name,
+            'source': source,
+            'target': value,
+            'note': note.text.trim(),
+          });
+        },
+        child: const Text('Mulai'),
+      ),
+    ],
+  );
 }
 
 class _CameraMetricTile extends StatelessWidget {
