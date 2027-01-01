@@ -222,6 +222,7 @@ class Api {
   }
 
   Future<Session?> _offlineLogin(String user, String password) async {
+    if (kIsWeb) return null;
     try {
       final raw = await _preferences.read(_localAccountKey(user));
       if (raw == null) return null;
@@ -257,6 +258,9 @@ class Api {
   }
 
   Future<void> _rememberOfflineLogin(String password, Session value) async {
+    // PBKDF2 600k in Dart web JS blocks the UI thread for a long time and
+    // makes a successful login look stuck. Offline login stays native-only.
+    if (kIsWeb) return;
     try {
       await _preferences.write(_reconnectPasswordKey(value.user), password);
       final salt = base64Url.normalize(
