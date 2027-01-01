@@ -533,6 +533,13 @@ class Api {
       (await _send('camera/image', query: {'id': id}) as Json)['image']
           as String?;
 
+  Future<Json> correctCameraReid(String eventId, String decision) async =>
+      await _send(
+            'camera/reid/correct',
+            body: {'eventId': eventId, 'decision': decision},
+          )
+          as Json;
+
   Future<List<Json>> cameraSources() async =>
       ((await _send('camera/sources') as Json)['sources'] as List).cast<Json>();
 

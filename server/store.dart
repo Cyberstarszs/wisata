@@ -3219,14 +3219,27 @@ class TicketStore {
       }
       final imagePath = _saveCameraImage(eventId, raw, input);
       List<double>? fingerprint;
-      if (imagePath != null && (category == 'Orang' || category == 'Garis')) {
+      Json imageQuality = {'status': imagePath == null ? 'no_image' : 'unchecked'};
+      if (imagePath != null && (category == 'Orang' || category == 'Garis' || category == 'Kendaraan')) {
         try {
-          fingerprint = _appearanceFingerprint(File(imagePath).readAsBytesSync());
+          Json? bbox;
+          for (final key in ['bbox','bounding_box','boundingBox','rect','object_rect','target_rect']) {
+            if (raw[key] is Json) bbox = raw[key] as Json;
+            if (raw[key] is List && (raw[key] as List).length >= 4) {
+              final v = raw[key] as List;
+              bbox = {'x': v[0], 'y': v[1], 'w': v[2], 'h': v[3]};
+            }
+          }
+          final profile = _appearanceProfile(File(imagePath).readAsBytesSync(), bbox: bbox);
+          fingerprint = profile.fingerprint;
+          imageQuality = profile.quality;
         } catch (_) {}
       }
       Json? bestMatch;
       var bestSimilarity = 0.0;
+      var matchPhotoCount = 0;
       if (fingerprint != null) {
+        final byVisitor = <String, List<(double, Json)>>{};
         for (final previous in next) {
           if (previous['appearanceFingerprint'] is! List) continue;
           final previousAt = DateTime.tryParse(previous['occurredAt']?.toString() ?? '');
@@ -3238,17 +3251,29 @@ class TicketStore {
             fingerprint,
             previous['appearanceFingerprint'],
           );
-          if (similarity > bestSimilarity) {
-            bestSimilarity = similarity;
-            bestMatch = previous;
+          final key = previous['visitorKey']?.toString() ?? previous['id'].toString();
+          (byVisitor[key] ??= []).add((similarity, previous));
+        }
+        for (final entries in byVisitor.values) {
+          entries.sort((a, b) => b.$1.compareTo(a.$1));
+          final top = entries.take(3).toList();
+          final combined = top.first.$1 * 0.7 +
+              (top.fold<double>(0, (sum, e) => sum + e.$1) / top.length) * 0.3;
+          if (combined > bestSimilarity) {
+            bestSimilarity = combined;
+            bestMatch = top.first.$2;
+            matchPhotoCount = top.length;
           }
         }
       }
+      final thresholdOffset = (_settings['reidThresholdOffset'] as num?)?.toDouble() ?? 0;
+      final sameThreshold = (0.92 + thresholdOffset).clamp(0.80, 0.98).toDouble();
+      final uncertainThreshold = (sameThreshold - 0.10).clamp(0.70, 0.95).toDouble();
       final reidStatus = fingerprint == null
           ? 'no_image'
-          : bestSimilarity >= 0.92
+          : bestSimilarity >= sameThreshold
           ? 'likely_same'
-          : bestSimilarity >= 0.82
+          : bestSimilarity >= uncertainThreshold
           ? 'uncertain'
           : 'new';
       final visitorKey = reidStatus == 'likely_same' && bestMatch?['visitorKey'] != null
@@ -3274,6 +3299,9 @@ class TicketStore {
         if (fingerprint != null)
           'reidSimilarity': double.parse(bestSimilarity.toStringAsFixed(4)),
         if (fingerprint != null) 'appearanceFingerprint': fingerprint,
+        'imageQuality': imageQuality,
+        'matchPhotoCount': matchPhotoCount,
+        if (objectCount is int && objectCount > 1) 'isGroup': true,
       });
       inserted++;
     }
@@ -3304,6 +3332,64 @@ class TicketStore {
       '${compact[1]}-${compact[2]}-${compact[3]}T${compact[4]}:${compact[5]}:${compact[6]}+07:00',
     );
     return local?.toUtc();
+  }
+
+  Json correctCameraReid(Json input, String actor) {
+    final eventId = input['eventId']?.toString() ?? '';
+    final decision = input['decision']?.toString() ?? '';
+    if (eventId.isEmpty || !['same', 'different'].contains(decision)) {
+      throw const ApiError(422, 'invalid_reid_correction', 'Koreksi tidak valid.');
+    }
+    final rows = [..._cameraAlerts];
+    final index = rows.indexWhere((row) => row['id'] == eventId);
+    if (index < 0) throw const ApiError(404, 'camera_event_not_found', 'Event tidak ditemukan.');
+    final row = {...rows[index]};
+    var offset = (_settings['reidThresholdOffset'] as num?)?.toDouble() ?? 0;
+    if (decision == 'same') {
+      row['reidStatus'] = 'likely_same';
+      row['reidCorrected'] = 'same';
+      offset = (offset - 0.01).clamp(-0.08, 0.08).toDouble();
+    } else {
+      row['reidStatus'] = 'new';
+      row['reidCorrected'] = 'different';
+      row['visitorKey'] = 'visitor-${eventId.hashCode.abs()}-corrected';
+      offset = (offset + 0.01).clamp(-0.08, 0.08).toDouble();
+    }
+    rows[index] = row;
+    _commit(_tickets,
+        cameraAlerts: rows,
+        settings: {..._settings, 'reidThresholdOffset': offset});
+    return {'ok': true, 'decision': decision, 'thresholdOffset': offset, 'actor': actor};
+  }
+
+  Json recordDahuaAlarm(Json input) {
+    final source = (input['device_name'] ?? input['deviceName'] ?? input['source'] ?? 'Dahua')
+        .toString().trim();
+    final rawTime = (input['dateTime'] ?? input['time'] ?? input['occurredAt'] ?? '').toString();
+    final parsed = rawTime.isEmpty ? DateTime.now().toUtc() : _parseVigiTime(rawTime);
+    if (parsed == null) {
+      throw const ApiError(422, 'invalid_dahua_alarm', 'Waktu alarm Dahua tidak valid.');
+    }
+    final eventType = (input['event_type'] ?? input['eventType'] ?? input['code'] ?? 'Tripwire Vehicle')
+        .toString();
+    final direction = (input['direction'] ?? input['Direction'] ?? '').toString();
+    final track = _findCameraValue(input, ['track_id','trackid','object_id','obj_id','target_id']);
+    final event = <String, dynamic>{
+      'event_type': eventType,
+      'dateTime': parsed.toIso8601String(),
+      if (direction.isNotEmpty) 'direction': direction,
+      if (track != null) 'track_id': track,
+      if (input['obj_num'] != null) 'obj_num': input['obj_num'],
+      if (input['image'] != null) 'image': input['image'],
+      if (input['snapshot'] != null) 'snapshot': input['snapshot'],
+      if (input['bbox'] != null) 'bbox': input['bbox'],
+    };
+    return recordVigiAlarm({
+      'device_name': source.isEmpty ? 'Dahua' : source,
+      if (input['ip'] != null) 'ip': input['ip'],
+      if (input['mac'] != null) 'mac': input['mac'],
+      'event_list': [event],
+    });
   }
 
   Json cameraSummary(
@@ -3520,6 +3606,21 @@ class TicketStore {
     final reidCheckedPeople = peopleEntryEvents
         .where((row) => row['reidStatus'] != null && row['reidStatus'] != 'no_image')
         .length;
+    final peopleInsideEstimate = max(0, peopleDetections - peopleOut);
+    final insideWarning = peopleOut > peopleDetections
+        ? 'Keluar lebih banyak dari masuk; periksa arah garis atau event yang terlewat.'
+        : null;
+    final groupEvents = peopleEntryEvents.where((row) => row['isGroup'] == true).length;
+    final groupPeople = peopleEntryEvents
+        .where((row) => row['isGroup'] == true)
+        .fold<int>(0, (sum, row) => sum + countFor(row));
+    final qualityWarnings = <String>{
+      for (final row in alerts)
+        if (row['imageQuality'] is Json &&
+            (row['imageQuality'] as Json)['status'] != null &&
+            (row['imageQuality'] as Json)['status'] != 'ok')
+          (row['imageQuality'] as Json)['status'].toString(),
+    }.toList();
     final paid = _tickets.where((row) {
       final at = DateTime.tryParse(
         (row['paidAt'] ?? row['createdAt'])?.toString() ?? '',
@@ -3676,6 +3777,11 @@ class TicketStore {
         'repeatPeople': repeatPeople,
         'uncertainPeople': uncertainPeople,
         'reidCheckedPeople': reidCheckedPeople,
+        'peopleInsideEstimate': peopleInsideEstimate,
+        'insideWarning': insideWarning,
+        'groupEvents': groupEvents,
+        'groupPeople': groupPeople,
+        'qualityWarnings': qualityWarnings,
         'vehicles': vehicleDetections,
         'peopleInArea': peopleInArea,
         'vehiclesInArea': vehiclesInArea,
@@ -3691,6 +3797,13 @@ class TicketStore {
       'testRuns': (_settings['cameraTestRuns'] as List? ?? const [])
           .whereType<Json>()
           .toList(),
+      'testScenarios': [
+        {'name': '10 orang satu per satu', 'target': 10, 'actual': peopleDetections},
+        {'name': '2 orang bersamaan', 'target': 2, 'actual': groupPeople},
+        {'name': 'Orang diam belum melewati garis', 'target': 0, 'actual': peopleInArea},
+        {'name': 'Orang sama keluar-masuk', 'target': 1, 'actual': uniquePeopleEstimate},
+        {'name': 'Batas maksimal bersamaan', 'target': null, 'actual': groupPeople},
+      ],
       'comparison': {
         'peopleDifference': peopleDetections - peopleSold,
         'peopleRatio': peopleSold == 0 ? null : peopleDetections / peopleSold,
@@ -3709,19 +3822,30 @@ class TicketStore {
     await _persistence?.close();
   }
 }
-List<double>? _appearanceFingerprint(List<int> bytes) {
+({List<double>? fingerprint, Json quality}) _appearanceProfile(List<int> bytes, {Json? bbox}) {
   try {
     final decoded = img.decodeImage(Uint8List.fromList(bytes));
-    if (decoded == null || decoded.width < 32 || decoded.height < 32) return null;
+    if (decoded == null || decoded.width < 32 || decoded.height < 32) return (fingerprint: null, quality: {'status':'too_small','width':decoded?.width ?? 0,'height':decoded?.height ?? 0});
     // Alarm snapshots usually place the detected person near the centre.
     // Use the central body region and ignore the outer background.
-    final x0 = (decoded.width * 0.32).floor();
-    final x1 = (decoded.width * 0.68).ceil();
-    final y0 = (decoded.height * 0.12).floor();
-    final y1 = (decoded.height * 0.94).ceil();
+    double normCoord(Object? v, double fallback) {
+      final n = v is num ? v.toDouble() : double.tryParse(v?.toString() ?? '');
+      if (n == null) return fallback;
+      return n > 1 ? (n / 1000).clamp(0, 1).toDouble() : n.clamp(0, 1).toDouble();
+    }
+    final hasBox = bbox != null && bbox.isNotEmpty;
+    final bx = normCoord(bbox?['x'] ?? bbox?['left'], 0.32);
+    final by = normCoord(bbox?['y'] ?? bbox?['top'], 0.12);
+    final bw = normCoord(bbox?['w'] ?? bbox?['width'], 0.36);
+    final bh = normCoord(bbox?['h'] ?? bbox?['height'], 0.82);
+    final x0 = (decoded.width * (hasBox ? bx : 0.32)).floor().clamp(0, decoded.width - 1);
+    final x1 = (decoded.width * (hasBox ? bx + bw : 0.68)).ceil().clamp(x0 + 1, decoded.width);
+    final y0 = (decoded.height * (hasBox ? by : 0.12)).floor().clamp(0, decoded.height - 1);
+    final y1 = (decoded.height * (hasBox ? by + bh : 0.94)).ceil().clamp(y0 + 1, decoded.height);
     // Three horizontal body bands, each with a 4x4x4 RGB histogram.
     final vector = List<double>.filled(3 * 64, 0);
     var samples = 0;
+    var brightness = 0.0;
     for (var y = y0; y < y1; y += 3) {
       final band = min(2, ((y - y0) * 3 / max(1, y1 - y0)).floor());
       for (var x = x0; x < x1; x += 3) {
@@ -3730,15 +3854,28 @@ List<double>? _appearanceFingerprint(List<int> bytes) {
         final g = min(3, (pixel.g.toInt() * 4) ~/ 256);
         final b = min(3, (pixel.b.toInt() * 4) ~/ 256);
         vector[band * 64 + r * 16 + g * 4 + b] += 1;
+        brightness += (pixel.r + pixel.g + pixel.b) / 3;
         samples++;
       }
     }
-    if (samples < 100) return null;
+    if (samples < 100) return (fingerprint: null, quality: {'status':'too_small','width':decoded.width,'height':decoded.height});
     final norm = sqrt(vector.fold<double>(0, (sum, v) => sum + v * v));
-    if (norm == 0) return null;
-    return [for (final v in vector) double.parse((v / norm).toStringAsFixed(6))];
+    if (norm == 0) return (fingerprint: null, quality: {'status':'blank','width':decoded.width,'height':decoded.height});
+    final avgBrightness = brightness / samples;
+    final personWidthRatio = (x1 - x0) / decoded.width;
+    return (
+      fingerprint: [for (final v in vector) double.parse((v / norm).toStringAsFixed(6))],
+      quality: {
+        'status': avgBrightness < 35 ? 'too_dark' : avgBrightness > 225 ? 'too_bright' : personWidthRatio < 0.08 ? 'person_too_small' : 'ok',
+        'brightness': double.parse(avgBrightness.toStringAsFixed(1)),
+        'width': decoded.width,
+        'height': decoded.height,
+        'personWidthRatio': double.parse(personWidthRatio.toStringAsFixed(3)),
+        'usedBoundingBox': hasBox,
+      },
+    );
   } catch (_) {
-    return null;
+    return (fingerprint: null, quality: {'status':'unreadable'});
   }
 }
 

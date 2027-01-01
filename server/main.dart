@@ -413,6 +413,15 @@ class Service {
       }
       return store.recordVigiAlarm(await _body(req, maxBytes: 8000000));
     }
+    if (method == 'POST' && path.startsWith('/api/camera/dahua/')) {
+      final supplied = path.substring('/api/camera/dahua/'.length);
+      if (cameraToken == null ||
+          cameraToken!.length < 32 ||
+          !_constantTimeTextEquals(supplied, cameraToken)) {
+        throw const ApiError(403, 'forbidden', 'Sumber kamera belum terdaftar.');
+      }
+      return store.recordDahuaAlarm(await _body(req, maxBytes: 8000000));
+    }
     if (method == 'POST' && path == '/api/camera/events') {
       if (cameraToken == null ||
           cameraToken!.length < 24 ||
@@ -701,6 +710,10 @@ class Service {
     if (method == 'POST' && path == '/api/camera/sources') {
       require('owner');
       return store.saveCameraSources(await _body(req), session.user);
+    }
+    if (method == 'POST' && path == '/api/camera/reid/correct') {
+      require('owner');
+      return store.correctCameraReid(await _body(req), session.user);
     }
     if (method == 'GET' && path == '/api/camera/tests') {
       require('owner');

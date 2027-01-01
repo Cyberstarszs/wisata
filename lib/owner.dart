@@ -1959,6 +1959,11 @@ class _CameraOverviewState extends State<CameraOverview> {
                 Icons.directions_car_outlined,
               ),
               (
+                'Masih di dalam (perkiraan)',
+                '${totals['peopleInsideEstimate'] ?? 0}',
+                Icons.meeting_room_outlined,
+              ),
+              (
                 'Tiket masuk lunas',
                 '${totals['tickets'] ?? 0}',
                 Icons.confirmation_number_outlined,
@@ -1994,7 +1999,7 @@ class _CameraOverviewState extends State<CameraOverview> {
         Padding(
           padding: EdgeInsets.only(top: 7, bottom: 4),
           child: Text(
-            'Masuk dihitung dari Line Crossing berarah masuk. Deteksi area: orang ${totals['peopleInArea'] ?? 0}, kendaraan ${totals['vehiclesInArea'] ?? 0}. Arah belum diketahui: ${totals['unknownDirection'] ?? 0} event. Orang masuk adalah total lintasan. Pengunjung unik diperkirakan dari kemiripan penampilan foto deteksi tanpa pengenalan wajah: kemungkinan orang sama ${totals['repeatPeople'] ?? 0}, ragu-ragu ${totals['uncertainPeople'] ?? 0}, terperiksa foto ${totals['reidCheckedPeople'] ?? 0}.',
+            'Masuk dihitung dari Line Crossing berarah masuk. Deteksi area: orang ${totals['peopleInArea'] ?? 0}, kendaraan ${totals['vehiclesInArea'] ?? 0}. Arah belum diketahui: ${totals['unknownDirection'] ?? 0} event. Orang masuk adalah total lintasan. Pengunjung unik diperkirakan dari kemiripan penampilan foto deteksi tanpa pengenalan wajah: kemungkinan orang sama ${totals['repeatPeople'] ?? 0}, ragu-ragu ${totals['uncertainPeople'] ?? 0}, terperiksa foto ${totals['reidCheckedPeople'] ?? 0}. Kelompok bersamaan: ${totals['groupEvents'] ?? 0} event/${totals['groupPeople'] ?? 0} orang.${totals['insideWarning'] != null ? ' ${totals['insideWarning']}' : ''}${(totals['qualityWarnings'] as List?)?.isNotEmpty == true ? ' Peringatan kualitas foto: ${(totals['qualityWarnings'] as List).join(', ')}.' : ''}',
             style: const TextStyle(color: muted, fontSize: 12),
           ),
         ),
@@ -2009,6 +2014,29 @@ class _CameraOverviewState extends State<CameraOverview> {
               style: const TextStyle(color: muted, fontSize: 12),
             ),
           ),
+        const SizedBox(height: 12),
+        title('Mode uji dosen'),
+        Panel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final scenario
+                  in ((value['testScenarios'] as List?) ?? const [])
+                      .whereType<Json>())
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 3),
+                  child: Text(
+                    '${scenario['name']}: hasil ${scenario['actual'] ?? 0}${scenario['target'] != null ? ' dari target ${scenario['target']}' : ''}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+              const Text(
+                'Dahua kendaraan: arahkan HTTP Push/Send Command ke /api/camera/dahua/<token-kamera> dengan event tripwire, direction in/out, foto, dan track ID bila tersedia.',
+                style: TextStyle(color: muted, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 12),
         title('Aktivitas terbaru'),
         if (alerts.isEmpty)
@@ -2055,6 +2083,26 @@ class _CameraOverviewState extends State<CameraOverview> {
                             ),
                           ],
                         ),
+                      ),
+                      PopupMenuButton<String>(
+                        tooltip: 'Koreksi kemiripan',
+                        onSelected: (decision) async {
+                          await widget.api.correctCameraReid(
+                            '${alerts[i]['id']}',
+                            decision,
+                          );
+                          refresh();
+                        },
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: 'same',
+                            child: Text('Orang yang sama'),
+                          ),
+                          PopupMenuItem(
+                            value: 'different',
+                            child: Text('Orang berbeda'),
+                          ),
+                        ],
                       ),
                       if (alerts[i]['hasImage'] == true)
                         IconButton(
