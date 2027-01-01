@@ -2526,6 +2526,79 @@ class TicketStore {
     return {'duplicate': false};
   }
 
+  String? _findCameraValue(dynamic value, List<String> keys) {
+    if (value is Map) {
+      for (final entry in value.entries) {
+        final key = entry.key.toString().toLowerCase();
+        if (keys.contains(key) &&
+            (entry.value is String || entry.value is num)) {
+          final text = entry.value.toString().trim();
+          if (text.isNotEmpty) return text;
+        }
+      }
+      for (final child in value.values) {
+        final found = _findCameraValue(child, keys);
+        if (found != null) return found;
+      }
+    } else if (value is List) {
+      for (final child in value) {
+        final found = _findCameraValue(child, keys);
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  String? _saveCameraImage(String eventId, Json raw, Json input) {
+    final encoded = _findCameraValue(raw, [
+      'image',
+      'image_data',
+      'imagedata',
+      'snapshot',
+      'picture',
+      'pic',
+      'jpeg',
+      'jpg',
+      'base64',
+    ]) ?? _findCameraValue(input, [
+      'image',
+      'image_data',
+      'imagedata',
+      'snapshot',
+      'picture',
+      'pic',
+      'jpeg',
+      'jpg',
+      'base64',
+    ]);
+    if (encoded == null || encoded.length < 100 || encoded.length > 7000000) {
+      return null;
+    }
+    try {
+      final clean = encoded.contains(',')
+          ? encoded.substring(encoded.indexOf(',') + 1)
+          : encoded;
+      final bytes = base64Decode(clean);
+      if (bytes.length < 100 || bytes.length > 5000000) return null;
+      final dir = Directory('${_dataDirectory.path}/camera-images')
+        ..createSync(recursive: true);
+      final safe = eventId.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+      final file = File('${dir.path}/$safe.jpg');
+      if (!file.existsSync()) file.writeAsBytesSync(bytes, flush: true);
+      return file.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  File? cameraImageFile(String eventId) {
+    final row = _cameraAlerts.where((r) => r['id'] == eventId).firstOrNull;
+    final path = row?['imagePath'];
+    if (path is! String) return null;
+    final file = File(path);
+    return file.existsSync() ? file : null;
+  }
+
   Json recordVigiAlarm(Json input) {
     final deviceName = input['device_name'];
     final ip = input['ip'];
@@ -2601,8 +2674,26 @@ class TicketStore {
       )) {
         continue;
       }
+      final trackId = _findCameraValue(raw, [
+        'track_id',
+        'trackid',
+        'track_no',
+        'trackno',
+        'object_id',
+        'objectid',
+        'obj_id',
+        'objid',
+        'target_id',
+        'targetid',
+        'person_id',
+        'personid',
+      ]);
+      final imagePath = _saveCameraImage(eventId, raw, input);
       next.add({
         'id': eventId,
+        if (trackId != null)
+          'trackId': trackId.substring(0, min(trackId.length, 80)),
+        if (imagePath != null) 'imagePath': imagePath,
         'source': source,
         if (cleanDeviceName != null) 'deviceName': cleanDeviceName,
         'category': category,
@@ -2924,7 +3015,9 @@ class TicketStore {
       'alerts': [
         for (final row in alerts.take(100))
           {
-            ...row,
+            for (final entry in row.entries)
+              if (entry.key != 'imagePath') entry.key: entry.value,
+            'hasImage': row['imagePath'] is String,
             'cameraName': configFor(row)?['name'] ?? _cameraIdentity(row),
             'role': configFor(row)?['role'],
           },

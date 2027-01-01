@@ -411,7 +411,7 @@ class Service {
           'Alarm kamera harus dikirim sebagai JSON.',
         );
       }
-      return store.recordVigiAlarm(await _body(req, maxBytes: 32768));
+      return store.recordVigiAlarm(await _body(req, maxBytes: 8000000));
     }
     if (method == 'POST' && path == '/api/camera/events') {
       if (cameraToken == null ||
@@ -952,6 +952,14 @@ class Service {
         cashier: query['cashier'],
         method: query['method'],
       );
+    }
+    if (method == 'GET' && path == '/api/camera/image') {
+      require('owner');
+      final file = store.cameraImageFile(req.uri.queryParameters['id'] ?? '');
+      if (file == null) {
+        throw const ApiError(404, 'image_not_found', 'Foto bukti tidak ada.');
+      }
+      return {'image': base64Encode(file.readAsBytesSync())};
     }
     if (method == 'GET' && path == '/api/camera/summary') {
       require('owner');

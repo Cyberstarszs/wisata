@@ -2030,7 +2030,7 @@ class _CameraOverviewState extends State<CameraOverview> {
                               ),
                             ),
                             Text(
-                              '${alerts[i]['eventType'] ?? ''}',
+                              '${alerts[i]['eventType'] ?? ''}${alerts[i]['trackId'] != null ? ' · Track ${alerts[i]['trackId']}' : ''}',
                               style: const TextStyle(
                                 color: muted,
                                 fontSize: 12,
@@ -2039,6 +2039,41 @@ class _CameraOverviewState extends State<CameraOverview> {
                           ],
                         ),
                       ),
+                      if (alerts[i]['hasImage'] == true)
+                        IconButton(
+                          tooltip: 'Lihat foto bukti',
+                          icon: const Icon(Icons.image_outlined),
+                          onPressed: () => showDialog<void>(
+                            context: context,
+                            builder: (context) => AlertDialog(
+                              title: const Text('Foto bukti deteksi'),
+                              content: FutureBuilder<String?>(
+                                future: widget.api.cameraImage(
+                                  '${alerts[i]['id']}',
+                                ),
+                                builder: (context, snapshot) {
+                                  if (!snapshot.hasData) {
+                                    return const SizedBox(
+                                      height: 120,
+                                      child: Center(
+                                        child: CircularProgressIndicator(),
+                                      ),
+                                    );
+                                  }
+                                  return Image.memory(
+                                    base64Decode(snapshot.data!),
+                                  );
+                                },
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(context),
+                                  child: const Text('Tutup'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                       Text(
                         _cameraAlertTime(alerts[i]['occurredAt']),
                         style: const TextStyle(color: muted, fontSize: 11),
