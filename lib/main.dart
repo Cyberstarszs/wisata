@@ -60,6 +60,18 @@ class _WisataAppState extends State<WisataApp> {
     title: 'Tiket Wisata',
     debugShowCheckedModeBanner: false,
     theme: wisataTheme(),
+    builder: (context, child) {
+      final media = MediaQuery.of(context);
+      return MediaQuery(
+        data: media.copyWith(
+          textScaler: media.textScaler.clamp(
+            minScaleFactor: 0.9,
+            maxScaleFactor: 1.1,
+          ),
+        ),
+        child: child ?? const SizedBox.shrink(),
+      );
+    },
     home: session == null
         ? LoginPage(api, onLogin: (value) => setState(() => session = value))
         : Workspace(
