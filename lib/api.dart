@@ -36,21 +36,41 @@ class SecureLocalStore {
   static final _legacy = SharedPreferencesAsync();
 
   Future<String?> read(String key) async {
-    final value = await _secure.read(key: key);
-    if (value != null) return value;
+    if (kIsWeb) return _legacy.getString(key);
+    try {
+      final value = await _secure.read(key: key);
+      if (value != null) return value;
+    } catch (_) {
+      return _legacy.getString(key);
+    }
     final oldValue = await _legacy.getString(key);
     if (oldValue != null) {
-      await _secure.write(key: key, value: oldValue);
-      await _legacy.remove(key);
+      try {
+        await _secure.write(key: key, value: oldValue);
+        await _legacy.remove(key);
+      } catch (_) {}
     }
     return oldValue;
   }
 
-  Future<void> write(String key, String value) =>
-      _secure.write(key: key, value: value);
+  Future<void> write(String key, String value) async {
+    if (kIsWeb) {
+      await _legacy.setString(key, value);
+      return;
+    }
+    try {
+      await _secure.write(key: key, value: value);
+    } catch (_) {
+      await _legacy.setString(key, value);
+    }
+  }
 
   Future<void> delete(String key) async {
-    await _secure.delete(key: key);
+    if (!kIsWeb) {
+      try {
+        await _secure.delete(key: key);
+      } catch (_) {}
+    }
     await _legacy.remove(key);
   }
 }
