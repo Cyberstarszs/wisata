@@ -156,13 +156,13 @@ class PageBody extends StatelessWidget {
     bottom: footer != null && !footerEdgeToEdge,
     child: Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
+        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width < 680 ? MediaQuery.sizeOf(context).width : 680),
         child: Column(
           children: [
             if (pinnedTop != null) pinnedTop!,
             Expanded(
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(18, 16, 18, 24),
+                padding: EdgeInsets.fromLTRB(MediaQuery.sizeOf(context).width < 430 ? 14 : 18, 16, MediaQuery.sizeOf(context).width < 430 ? 14 : 18, 24),
                 children: [
                   if (onBack != null && showHeader)
                     Align(

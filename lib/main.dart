@@ -64,12 +64,15 @@ class _WisataAppState extends State<WisataApp> {
       final media = MediaQuery.of(context);
       return MediaQuery(
         data: media.copyWith(
-          textScaler: media.textScaler.clamp(
-            minScaleFactor: 0.9,
-            maxScaleFactor: 1.1,
+          textScaler: TextScaler.noScaling,
+        ),
+        child: ClipRect(
+          child: SizedBox(
+            width: media.size.width,
+            height: media.size.height,
+            child: child ?? const SizedBox.shrink(),
           ),
         ),
-        child: child ?? const SizedBox.shrink(),
       );
     },
     home: session == null
