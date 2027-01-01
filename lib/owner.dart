@@ -115,9 +115,9 @@ class OwnerOverview extends StatefulWidget {
 class _OwnerOverviewState extends State<OwnerOverview> {
   Map<String, String> filters = Map.of(emptyReportFilters);
   Json facets = const {'stations': <String>[], 'cashiers': <String>[]};
-  late Future<(Json, Json, String, List<Json>)> result = load();
+  late Future<(Json, Json, String)> result = load();
 
-  Future<(Json, Json, String, List<Json>)> load() async {
+  Future<(Json, Json, String)> load() async {
     final reportPeriod = widget.period;
     final responses = await Future.wait<dynamic>([
       widget.api.summary(
@@ -125,7 +125,6 @@ class _OwnerOverviewState extends State<OwnerOverview> {
         filters: activeFilterCount(filters) == 0 ? null : filters,
       ),
       if (!widget.report) widget.api.camera(reportPeriod),
-      if (!widget.report) widget.api.shiftAlerts(dashboard: true),
     ]);
     final data = responses[0] as Json;
     if (widget.report) {
@@ -140,10 +139,7 @@ class _OwnerOverviewState extends State<OwnerOverview> {
     final cameras = widget.report
         ? const <String, dynamic>{'sources': <Json>[], 'integration': {}}
         : responses[1] as Json;
-    final rawAlerts = widget.report
-        ? const <Json>[]
-        : (responses[2] as List).cast<Json>();
-    return (data, cameras, DateTime.now().toUtc().toIso8601String(), rawAlerts);
+    return (data, cameras, DateTime.now().toUtc().toIso8601String());
   }
 
   @override
@@ -243,7 +239,7 @@ class _OwnerOverviewState extends State<OwnerOverview> {
               result = load();
             }),
             data: (payload) {
-              final (data, cameras, updatedAt, alerts) = payload;
+              final (data, cameras, updatedAt) = payload;
               final range = '${data['from']} – ${data['to']} · WIB';
               final sources = (cameras['sources'] as List).cast<Json>();
               final rows = (data['rows'] as List)
@@ -259,14 +255,7 @@ class _OwnerOverviewState extends State<OwnerOverview> {
                   .where((row) => row.usedAt == null)
                   .fold<int>(0, (sum, row) => sum + row.quantity);
               if (!widget.report) {
-                return _dashboardContent(
-                  data,
-                  cameras,
-                  updatedAt,
-                  rows,
-                  range,
-                  alerts,
-                );
+                return _dashboardContent(data, cameras, updatedAt, rows, range);
               }
               final trend = (data['trend'] as List).cast<Json>();
               final shiftReports =
@@ -460,7 +449,6 @@ class _OwnerOverviewState extends State<OwnerOverview> {
     String updatedAt,
     List<Ticket> rows,
     String range,
-    List<Json> alerts,
   ) {
     final sources = (cameras['sources'] as List).cast<Json>();
     final admissionTransactions = rows
@@ -483,40 +471,9 @@ class _OwnerOverviewState extends State<OwnerOverview> {
         : sources.any((source) => source['stale'] == true)
         ? 'Data perlu diperbarui'
         : 'Aktif';
-    String shiftAlertDetails(Json alert) {
-      final opening = alert['openingVariance'] as int?;
-      final closing = alert['closingVariance'] as int?;
-      final details = <String>[
-        if (opening != null && opening != 0)
-          'Buka ${rupiah(alert['openingCash'] as int)} / ${rupiah(alert['expectedOpeningCash'] as int)}',
-        if (closing != null && closing != 0)
-          'Tutup ${rupiah(alert['closingCash'] as int)} / ${rupiah(alert['expectedClosingCash'] as int)}',
-      ];
-      return details.join(' · ');
-    }
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (alerts.isNotEmpty) ...[
-          Panel(
-            color: const Color(0xfffff7e8),
-            outline: true,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                title('Periksa kas shift'),
-                for (final alert in alerts.take(4))
-                  metric(
-                    '${alert['station']} · ${alert['cashier']}',
-                    shiftAlertDetails(alert),
-                    foreground: amber,
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
-        ],
         _DashboardIncomeCard(
           income: data['income'] as int,
           ticketIncome: data['admissionIncome'] as int,
