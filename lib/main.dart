@@ -132,6 +132,9 @@ class _LoginPageState extends State<LoginPage> {
     });
     try {
       final result = await widget.api.login(user.text.trim(), password.text);
+      FocusManager.instance.primaryFocus?.unfocus();
+      await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+      await Future<void>.delayed(const Duration(milliseconds: 350));
       if (mounted) widget.onLogin(result);
     } on Failure catch (failure) {
       if (mounted) {
