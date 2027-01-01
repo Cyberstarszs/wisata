@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -164,6 +165,7 @@ class TicketStore {
     _corrections = ((state['corrections'] as List?) ?? []).cast<Json>();
     _tariffHistory = ((state['tariffHistory'] as List?) ?? []).cast<Json>();
     _shifts = ((state['shifts'] as List?) ?? []).cast<Json>();
+    scheduleMicrotask(_processReidQueue);
   }
 
   final String? staticQris;
@@ -171,6 +173,7 @@ class TicketStore {
   final Map<String, MySqlRecordChange> _pendingChanges = {};
   int _revision = 0;
   int _persistedRevision = 0;
+  bool _reidQueueRunning = false;
 
   static String _crc16(String value) {
     var crc = 0xFFFF;
@@ -3245,67 +3248,16 @@ class TicketStore {
         continue;
       }
       final imagePath = _saveCameraImage(eventId, raw, input);
-      List<double>? fingerprint;
-      Json imageQuality = {'status': imagePath == null ? 'no_image' : 'unchecked'};
-      if (imagePath != null && (category == 'Orang' || category == 'Garis' || category == 'Kendaraan')) {
-        try {
-          Json? bbox;
-          for (final key in ['bbox','bounding_box','boundingBox','rect','object_rect','target_rect']) {
-            if (raw[key] is Json) bbox = raw[key] as Json;
-            if (raw[key] is List && (raw[key] as List).length >= 4) {
-              final v = raw[key] as List;
-              bbox = {'x': v[0], 'y': v[1], 'w': v[2], 'h': v[3]};
-            }
-          }
-          final profile = _appearanceProfile(File(imagePath).readAsBytesSync(), bbox: bbox);
-          fingerprint = profile.fingerprint;
-          imageQuality = profile.quality;
-        } catch (_) {}
-      }
-      Json? bestMatch;
-      var bestSimilarity = 0.0;
-      var matchPhotoCount = 0;
-      if (fingerprint != null) {
-        final byVisitor = <String, List<(double, Json)>>{};
-        for (final previous in next) {
-          if (previous['appearanceFingerprint'] is! List) continue;
-          final previousAt = DateTime.tryParse(previous['occurredAt']?.toString() ?? '');
-          if (previousAt == null ||
-              parsedTime.difference(previousAt).abs() > const Duration(hours: 12)) {
-            continue;
-          }
-          final similarity = _fingerprintSimilarity(
-            fingerprint,
-            previous['appearanceFingerprint'],
-          );
-          final key = previous['visitorKey']?.toString() ?? previous['id'].toString();
-          (byVisitor[key] ??= []).add((similarity, previous));
-        }
-        for (final entries in byVisitor.values) {
-          entries.sort((a, b) => b.$1.compareTo(a.$1));
-          final top = entries.take(3).toList();
-          final combined = top.first.$1 * 0.7 +
-              (top.fold<double>(0, (sum, e) => sum + e.$1) / top.length) * 0.3;
-          if (combined > bestSimilarity) {
-            bestSimilarity = combined;
-            bestMatch = top.first.$2;
-            matchPhotoCount = top.length;
-          }
+      Json? bbox;
+      for (final key in ['bbox','bounding_box','boundingBox','rect','object_rect','target_rect']) {
+        if (raw[key] is Json) bbox = raw[key] as Json;
+        if (raw[key] is List && (raw[key] as List).length >= 4) {
+          final v = raw[key] as List;
+          bbox = {'x': v[0], 'y': v[1], 'w': v[2], 'h': v[3]};
         }
       }
-      final thresholdOffset = (_settings['reidThresholdOffset'] as num?)?.toDouble() ?? 0;
-      final sameThreshold = (0.92 + thresholdOffset).clamp(0.80, 0.98).toDouble();
-      final uncertainThreshold = (sameThreshold - 0.10).clamp(0.70, 0.95).toDouble();
-      final reidStatus = fingerprint == null
-          ? 'no_image'
-          : bestSimilarity >= sameThreshold
-          ? 'likely_same'
-          : bestSimilarity >= uncertainThreshold
-          ? 'uncertain'
-          : 'new';
-      final visitorKey = reidStatus == 'likely_same' && bestMatch?['visitorKey'] != null
-          ? bestMatch!['visitorKey'].toString()
-          : 'visitor-${eventId.hashCode.abs()}';
+      final reidStatus = imagePath == null ? 'no_image' : 'queued';
+      final visitorKey = 'visitor-${eventId.hashCode.abs()}';
       next.add({
         'id': eventId,
         if (cleanTrackId != null) 'trackId': cleanTrackId,
@@ -3323,11 +3275,8 @@ class TicketStore {
         if (cleanDirection != null) 'direction': cleanDirection,
         'visitorKey': visitorKey,
         'reidStatus': reidStatus,
-        if (fingerprint != null)
-          'reidSimilarity': double.parse(bestSimilarity.toStringAsFixed(4)),
-        if (fingerprint != null) 'appearanceFingerprint': fingerprint,
-        'imageQuality': imageQuality,
-        'matchPhotoCount': matchPhotoCount,
+        'imageQuality': {'status': imagePath == null ? 'no_image' : 'queued'},
+        if (bbox != null) 'bbox': bbox,
         if (objectCount is int && objectCount > 1) 'isGroup': true,
       });
       inserted++;
@@ -3337,6 +3286,7 @@ class TicketStore {
           ? next
           : next.sublist(next.length - 5000);
       _commit(_tickets, cameraAlerts: bounded);
+      scheduleMicrotask(_processReidQueue);
     }
     return {'accepted': inserted};
   }
@@ -3359,6 +3309,105 @@ class TicketStore {
       '${compact[1]}-${compact[2]}-${compact[3]}T${compact[4]}:${compact[5]}:${compact[6]}+07:00',
     );
     return local?.toUtc();
+  }
+
+
+  Future<void> _processReidQueue() async {
+    if (_reidQueueRunning) return;
+    _reidQueueRunning = true;
+    try {
+      while (true) {
+        final index = _cameraAlerts.indexWhere(
+          (row) => row['reidStatus'] == 'queued' && row['imagePath'] is String,
+        );
+        if (index < 0) break;
+        final row = {..._cameraAlerts[index]};
+        List<double>? fingerprint;
+        Json imageQuality = {'status': 'unreadable'};
+        try {
+          final profile = _appearanceProfile(
+            File(row['imagePath'] as String).readAsBytesSync(),
+            bbox: row['bbox'] is Json ? row['bbox'] as Json : null,
+          );
+          fingerprint = profile.fingerprint;
+          imageQuality = profile.quality;
+        } catch (_) {}
+        Json? bestMatch;
+        var bestSimilarity = 0.0;
+        var matchPhotoCount = 0;
+        final parsedTime = DateTime.tryParse(row['occurredAt']?.toString() ?? '');
+        if (fingerprint != null && parsedTime != null) {
+          final byVisitor = <String, List<(double, Json)>>{};
+          for (final previous in _cameraAlerts) {
+            if (previous['id'] == row['id'] ||
+                previous['appearanceFingerprint'] is! List) {
+              continue;
+            }
+            final previousAt = DateTime.tryParse(
+              previous['occurredAt']?.toString() ?? '',
+            );
+            if (previousAt == null ||
+                parsedTime.difference(previousAt).abs() >
+                    const Duration(hours: 12)) {
+              continue;
+            }
+            final similarity = _fingerprintSimilarity(
+              fingerprint,
+              previous['appearanceFingerprint'],
+            );
+            final key =
+                previous['visitorKey']?.toString() ?? previous['id'].toString();
+            (byVisitor[key] ??= []).add((similarity, previous));
+          }
+          for (final entries in byVisitor.values) {
+            entries.sort((a, b) => b.$1.compareTo(a.$1));
+            final top = entries.take(3).toList();
+            final combined =
+                top.first.$1 * 0.7 +
+                (top.fold<double>(0, (sum, e) => sum + e.$1) / top.length) *
+                    0.3;
+            if (combined > bestSimilarity) {
+              bestSimilarity = combined;
+              bestMatch = top.first.$2;
+              matchPhotoCount = top.length;
+            }
+          }
+        }
+        final thresholdOffset =
+            (_settings['reidThresholdOffset'] as num?)?.toDouble() ?? 0;
+        final sameThreshold = (0.92 + thresholdOffset).clamp(0.80, 0.98).toDouble();
+        final uncertainThreshold =
+            (sameThreshold - 0.10).clamp(0.70, 0.95).toDouble();
+        row['reidStatus'] = fingerprint == null
+            ? 'no_image'
+            : bestSimilarity >= sameThreshold
+            ? 'likely_same'
+            : bestSimilarity >= uncertainThreshold
+            ? 'uncertain'
+            : 'new';
+        if (row['reidStatus'] == 'likely_same' &&
+            bestMatch?['visitorKey'] != null) {
+          row['visitorKey'] = bestMatch!['visitorKey'];
+        }
+        row['imageQuality'] = imageQuality;
+        row['matchPhotoCount'] = matchPhotoCount;
+        if (fingerprint != null) {
+          row['reidSimilarity'] = double.parse(
+            bestSimilarity.toStringAsFixed(4),
+          );
+          row['appearanceFingerprint'] = fingerprint;
+        }
+        final rows = [..._cameraAlerts];
+        final currentIndex = rows.indexWhere((item) => item['id'] == row['id']);
+        if (currentIndex >= 0) {
+          rows[currentIndex] = row;
+          _commit(_tickets, cameraAlerts: rows);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    } finally {
+      _reidQueueRunning = false;
+    }
   }
 
   Json correctCameraReid(Json input, String actor) {
@@ -3804,6 +3853,7 @@ class TicketStore {
         'repeatPeople': repeatPeople,
         'uncertainPeople': uncertainPeople,
         'reidCheckedPeople': reidCheckedPeople,
+        'reidQueuedPeople': peopleEntryEvents.where((row) => row['reidStatus'] == 'queued').length,
         'peopleInsideEstimate': peopleInsideEstimate,
         'insideWarning': insideWarning,
         'groupEvents': groupEvents,
