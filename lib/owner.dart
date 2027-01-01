@@ -1999,7 +1999,7 @@ class _CameraOverviewState extends State<CameraOverview> {
         Padding(
           padding: EdgeInsets.only(top: 7, bottom: 4),
           child: Text(
-            'Masuk dihitung dari Line Crossing berarah masuk. Deteksi area: orang ${totals['peopleInArea'] ?? 0}, kendaraan ${totals['vehiclesInArea'] ?? 0}. Arah belum diketahui: ${totals['unknownDirection'] ?? 0} event. Orang masuk adalah total lintasan. Pengunjung unik diperkirakan dari kemiripan penampilan foto deteksi tanpa pengenalan wajah: kemungkinan orang sama ${totals['repeatPeople'] ?? 0}, ragu-ragu ${totals['uncertainPeople'] ?? 0}, terperiksa foto ${totals['reidCheckedPeople'] ?? 0}. Kelompok bersamaan: ${totals['groupEvents'] ?? 0} event/${totals['groupPeople'] ?? 0} orang.${totals['insideWarning'] != null ? ' ${totals['insideWarning']}' : ''}${(totals['qualityWarnings'] as List?)?.isNotEmpty == true ? ' Peringatan kualitas foto: ${(totals['qualityWarnings'] as List).join(', ')}.' : ''}',
+            'Masuk dihitung dari Line Crossing berarah masuk. Deteksi area: orang ${totals['peopleInArea'] ?? 0}, kendaraan ${totals['vehiclesInArea'] ?? 0}. Arah belum diketahui: ${totals['unknownDirection'] ?? 0} event. Orang masuk adalah total lintasan. Pengunjung unik diperkirakan dari kemiripan penampilan foto deteksi tanpa pengenalan wajah: kemungkinan orang sama ${totals['repeatPeople'] ?? 0}, ragu-ragu ${totals['uncertainPeople'] ?? 0}, terperiksa foto ${totals['reidCheckedPeople'] ?? 0}, antre analisis ${totals['reidQueuedPeople'] ?? 0}. Kelompok bersamaan: ${totals['groupEvents'] ?? 0} event/${totals['groupPeople'] ?? 0} orang.${totals['insideWarning'] != null ? ' ${totals['insideWarning']}' : ''}${(totals['qualityWarnings'] as List?)?.isNotEmpty == true ? ' Peringatan kualitas foto: ${(totals['qualityWarnings'] as List).join(', ')}.' : ''}',
             style: const TextStyle(color: muted, fontSize: 12),
           ),
         ),
@@ -2015,7 +2015,7 @@ class _CameraOverviewState extends State<CameraOverview> {
             ),
           ),
         const SizedBox(height: 12),
-        title('Mode uji dosen'),
+        title('Mode uji dosen (indikator periode)'),
         Panel(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,

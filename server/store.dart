@@ -166,6 +166,8 @@ class TicketStore {
     _tariffHistory = ((state['tariffHistory'] as List?) ?? []).cast<Json>();
     _shifts = ((state['shifts'] as List?) ?? []).cast<Json>();
     scheduleMicrotask(_processReidQueue);
+    scheduleMicrotask(_cleanupCameraImages);
+    Timer.periodic(const Duration(hours: 24), (_) => _cleanupCameraImages());
   }
 
   final String? staticQris;
@@ -3388,6 +3390,7 @@ class TicketStore {
         if (row['reidStatus'] == 'likely_same' &&
             bestMatch?['visitorKey'] != null) {
           row['visitorKey'] = bestMatch!['visitorKey'];
+          row['matchedVisitorKey'] = bestMatch!['visitorKey'];
         }
         row['imageQuality'] = imageQuality;
         row['matchPhotoCount'] = matchPhotoCount;
@@ -3424,6 +3427,7 @@ class TicketStore {
     if (decision == 'same') {
       row['reidStatus'] = 'likely_same';
       row['reidCorrected'] = 'same';
+      if (row['matchedVisitorKey'] != null) row['visitorKey'] = row['matchedVisitorKey'];
       offset = (offset - 0.01).clamp(-0.08, 0.08).toDouble();
     } else {
       row['reidStatus'] = 'new';
@@ -3446,8 +3450,12 @@ class TicketStore {
     if (parsed == null) {
       throw const ApiError(422, 'invalid_dahua_alarm', 'Waktu alarm Dahua tidak valid.');
     }
-    final eventType = (input['event_type'] ?? input['eventType'] ?? input['code'] ?? 'Tripwire Vehicle')
+    var eventType = (input['event_type'] ?? input['eventType'] ?? input['code'] ?? 'Tripwire Vehicle')
         .toString();
+    if (eventType.toLowerCase().contains('tripwire') ||
+        eventType.toLowerCase().contains('vehicle')) {
+      eventType = 'Line Crossing Vehicle';
+    }
     final direction = (input['direction'] ?? input['Direction'] ?? '').toString();
     final track = _findCameraValue(input, ['track_id','trackid','object_id','obj_id','target_id']);
     final event = <String, dynamic>{
@@ -3668,11 +3676,18 @@ class TicketStore {
               directionFor(row) == 'in',
         )
         .toList();
-    final uniquePeopleEstimate = peopleEntryEvents
-        .map((row) => row['visitorKey']?.toString() ?? row['id']?.toString() ?? '')
-        .where((key) => key.isNotEmpty)
-        .toSet()
-        .length;
+    final uniquePeopleEstimate =
+        peopleEntryEvents
+            .map(
+              (row) => row['visitorKey']?.toString() ?? row['id']?.toString() ?? '',
+            )
+            .where((key) => key.isNotEmpty)
+            .toSet()
+            .length +
+        peopleEntryEvents.fold<int>(
+          0,
+          (sum, row) => sum + max(0, countFor(row) - 1),
+        );
     final repeatPeople = peopleEntryEvents
         .where((row) => row['reidStatus'] == 'likely_same')
         .length;
@@ -3680,7 +3695,7 @@ class TicketStore {
         .where((row) => row['reidStatus'] == 'uncertain')
         .length;
     final reidCheckedPeople = peopleEntryEvents
-        .where((row) => row['reidStatus'] != null && row['reidStatus'] != 'no_image')
+        .where((row) => row['reidStatus'] != null && row['reidStatus'] != 'no_image' && row['reidStatus'] != 'queued')
         .length;
     final peopleInsideEstimate = max(0, peopleDetections - peopleOut);
     final insideWarning = peopleOut > peopleDetections
