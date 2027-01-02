@@ -113561,29 +113561,29 @@ o=A.cI(q,A.bn(A.b([A.bB(A.ax(A.b([B.b0h,A.I(p===0?"Semua data":""+p+" filter akt
 s=r.f
 if(s===$)s=r.f=r.dl(0)
 return A.cI(q,A.eJ(A.b([A.rn(new A.aIG(r,a),s,new A.aIH(r),t._P)],t.p),q,!1,q,o,!1,"Owner \xb7 Waktu operasional WIB",m),B.S,q,q,n,q,q,q,q,q,q,q)},
-agR(a,b,a0,a1,a2){var s,r,q,p,o,n=null,m="admissionIncome",l="parkingIncome",k="Orang masuk",j=J.U(b),i=t.j,h=t.P,g=J.bA(i.a(j.h(b,"sources")),h),f=A.a0(a1),e=f.i("aF<1>"),d=new A.aF(a1,new A.aIl(),e).gv(0),c=new A.aF(a1,new A.aIm(),e).gv(0)
-e=g.$ti.i("aF<a1.E>")
-s=new A.aF(g,new A.aIn(),e).fc(0,0,new A.aIo())
-r=new A.aF(g,new A.aIp(),e).fc(0,0,new A.aIq())
-q=t.h.a(j.h(b,"integration"))
+agR(a,b,c,a0,a1){var s,r,q,p,o,n=null,m="admissionIncome",l="parkingIncome",k=J.U(b),j=t.j,i=t.P,h=J.bA(j.a(k.h(b,"sources")),i),g=A.a0(a0),f=g.i("aF<1>"),e=new A.aF(a0,new A.aIl(),f).gv(0),d=new A.aF(a0,new A.aIm(),f).gv(0)
+f=h.$ti.i("aF<a1.E>")
+s=new A.aF(h,new A.aIn(),f).fc(0,0,new A.aIo())
+r=new A.aF(h,new A.aIp(),f).fc(0,0,new A.aIq())
+q=t.h.a(k.h(b,"integration"))
 if(!J.c(q==null?n:J.o(q,"configured"),!0))p="Belum terhubung"
-else if(g.gv(0)===0)p="Menunggu data"
-else{j=g.eT(g,new A.aIr())?"Data perlu diperbarui":"Aktif"
-p=j}j=J.U(a)
-e=t.p
-h=A.b([new A.a_o(A.aL(j.h(a,"income")),A.aL(j.h(a,m)),A.aL(j.h(a,l)),n),B.aU,A.bn(A.b([A.bB(new A.JX("Orang, tiket lunas",A.i(j.h(a,"peopleSold")),B.iU,B.iA,n),1),B.dm,A.bB(new A.JX("Orang tervalidasi",A.i(j.h(a,"peopleAdmitted")),B.Yg,B.Tv,n),1)],e),B.R,B.C,B.H,0,n),B.dT,A.aX_(B.az,J.bA(i.a(j.h(a,"trend")),h),"Belum ada pengunjung tervalidasi.",new A.aIs(),"Pengunjung tervalidasi",k,"people"),B.dT,A.bn(A.b([A.bB(new A.JW("Tiket masuk","Rp"+A.bH(""+A.aL(j.h(a,m))),""+d+" transaksi",B.XV,n),1),B.dm,A.bB(new A.JW("Parkir","Rp"+A.bH(""+A.aL(j.h(a,l))),""+c+" transaksi \xb7 "+A.i(j.h(a,"vehicles"))+" kendaraan",B.fr,n),1)],e),B.R,B.C,B.H,0,n)],e)
-if(A.aL(j.h(a,"pending"))>0)B.l.L(h,A.b([B.dT,new A.bY("Menunggu",A.i(j.h(a,"pending"))+" transaksi","warning",n)],e))
-h.push(B.dT)
-j=A.b([A.bn(A.b([A.bB(new A.aj(B.br,A.I("Transaksi terbaru",n,n,n,B.bt,n,n,n),n),1),A.e4(!1,B.b_S,n,n,n,n,n,n,new A.aIt(this),n,n)],e),B.R,B.C,B.H,0,n)],e)
-if(a1.length===0)j.push(B.b_V)
-else for(i=A.eM(a1,0,A.il(4,"count",t.S),f.c),f=i.$ti,i=new A.aV(i,i.gv(0),f.i("aV<au.E>")),f=f.i("au.E");i.B();){o=i.d
-j.push(new A.a_p(o==null?f.a(o):o,n))}h.push(new A.c4(A.ax(j,B.aw,B.C,B.H,0,B.K),B.E,!1,n))
-h.push(B.dT)
-j=A.cI(n,B.Z2,B.S,n,n,new A.c9(B.Ub,n,n,A.cw(12),n,n,B.aH),n,38,n,n,n,n,38)
-j=A.bn(A.b([j,B.dm,A.bB(A.ax(A.b([B.b14,A.I(p,n,n,n,A.fL(n,n,p==="Aktif"?B.az:B.bq,n,n,n,n,n,n,n,n,12,n,n,n,n,n,!0,n,n,n,n,n,n,n,n),n,n,n)],e),B.ah,B.C,B.H,0,B.K),1),A.e4(!1,B.b0H,n,n,n,n,n,n,this.a.f,n,n)],e),B.R,B.C,B.H,0,n)
-i=A.bB(new A.Jq(k,s===0?"\u2014":""+s,n),1)
-h.push(new A.c4(A.ax(A.b([j,B.wx,A.bn(A.b([i,A.bB(new A.cE(B.fZ,n,n,new A.Jq("Kendaraan masuk",r===0?"\u2014":""+r,n),n),1)],e),B.R,B.eJ,B.H,0,n),B.c9,new A.cE(B.at,n,n,A.I("Update "+A.ee(a0),n,n,n,B.fO,n,n,n),n)],e),B.aw,B.C,B.H,0,B.K),B.TJ,!0,n))
-return A.ax(h,B.aw,B.C,B.H,0,B.K)}}
+else if(h.gv(0)===0)p="Menunggu data"
+else{k=h.eT(h,new A.aIr())?"Data perlu diperbarui":"Aktif"
+p=k}k=J.U(a)
+f=t.p
+i=A.b([new A.a_o(A.aL(k.h(a,"income")),A.aL(k.h(a,m)),A.aL(k.h(a,l)),n),B.aU,A.bn(A.b([A.bB(new A.JX("Orang, tiket lunas",A.i(k.h(a,"peopleSold")),B.iU,B.iA,n),1),B.dm,A.bB(new A.JX("Orang tervalidasi",A.i(k.h(a,"peopleAdmitted")),B.Yg,B.Tv,n),1)],f),B.R,B.C,B.H,0,n),B.dT,A.aX_(B.az,J.bA(j.a(k.h(a,"trend")),i),"Belum ada pengunjung tervalidasi.",new A.aIs(),"Pengunjung tervalidasi","Orang masuk","people"),B.dT,A.bn(A.b([A.bB(new A.JW("Tiket masuk","Rp"+A.bH(""+A.aL(k.h(a,m))),""+e+" transaksi",B.XV,n),1),B.dm,A.bB(new A.JW("Parkir","Rp"+A.bH(""+A.aL(k.h(a,l))),""+d+" transaksi \xb7 "+A.i(k.h(a,"vehicles"))+" kendaraan",B.fr,n),1)],f),B.R,B.C,B.H,0,n)],f)
+if(A.aL(k.h(a,"pending"))>0)B.l.L(i,A.b([B.dT,new A.bY("Menunggu",A.i(k.h(a,"pending"))+" transaksi","warning",n)],f))
+i.push(B.dT)
+k=A.b([A.bn(A.b([A.bB(new A.aj(B.br,A.I("Transaksi terbaru",n,n,n,B.bt,n,n,n),n),1),A.e4(!1,B.b_S,n,n,n,n,n,n,new A.aIt(this),n,n)],f),B.R,B.C,B.H,0,n)],f)
+if(a0.length===0)k.push(B.b_V)
+else for(j=A.eM(a0,0,A.il(4,"count",t.S),g.c),g=j.$ti,j=new A.aV(j,j.gv(0),g.i("aV<au.E>")),g=g.i("au.E");j.B();){o=j.d
+k.push(new A.a_p(o==null?g.a(o):o,n))}i.push(new A.c4(A.ax(k,B.aw,B.C,B.H,0,B.K),B.E,!1,n))
+i.push(B.dT)
+k=A.cI(n,B.Z2,B.S,n,n,new A.c9(B.Ub,n,n,A.cw(12),n,n,B.aH),n,38,n,n,n,n,38)
+k=A.bn(A.b([k,B.dm,A.bB(A.ax(A.b([B.b14,A.I(p,n,n,n,A.fL(n,n,p==="Aktif"?B.az:B.bq,n,n,n,n,n,n,n,n,12,n,n,n,n,n,!0,n,n,n,n,n,n,n,n),n,n,n)],f),B.ah,B.C,B.H,0,B.K),1),A.e4(!1,B.b0H,n,n,n,n,n,n,this.a.f,n,n)],f),B.R,B.C,B.H,0,n)
+j=A.bB(new A.Jq("Lintasan orang",s===0?"\u2014":""+s,n),1)
+i.push(new A.c4(A.ax(A.b([k,B.wx,A.bn(A.b([j,A.bB(new A.cE(B.fZ,n,n,new A.Jq("Kendaraan masuk",r===0?"\u2014":""+r,n),n),1)],f),B.R,B.eJ,B.H,0,n),B.c9,new A.cE(B.at,n,n,A.I("Update "+A.ee(c),n,n,n,B.fO,n,n,n),n)],f),B.aw,B.C,B.H,0,B.K),B.TJ,!0,n))
+return A.ax(i,B.aw,B.C,B.H,0,B.K)}}
 A.aII.prototype={
 $0(){var s=this.a
 s.f=s.dl(0)},
