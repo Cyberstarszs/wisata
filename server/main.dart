@@ -309,6 +309,16 @@ class Service {
       await r.close();
       return;
     }
+    final isCameraAlarm =
+        req.uri.path.startsWith('/api/camera/alarm/') ||
+        req.uri.path.startsWith('/api/camera/dahua/');
+    if (isCameraAlarm) {
+      stderr.writeln(
+        'CCTV alarm masuk: method=${req.method} '
+        'contentType=${req.headers.contentType?.mimeType ?? '-'} '
+        'contentLength=${req.contentLength}',
+      );
+    }
     try {
       if (!req.uri.path.startsWith('/api/')) {
         await _static(req);
@@ -318,8 +328,14 @@ class Service {
         await store.flush();
         r.headers.contentType = ContentType.json;
         r.write(jsonEncode(result));
+        if (isCameraAlarm) stderr.writeln('CCTV alarm diterima: status=200');
       }
     } on ApiError catch (error) {
+      if (isCameraAlarm) {
+        stderr.writeln(
+          'CCTV alarm ditolak: status=${error.status} code=${error.code}',
+        );
+      }
       try {
         await store.flush();
       } catch (persistError, stack) {
@@ -340,6 +356,9 @@ class Service {
       r.headers.contentType = ContentType.json;
       r.write(jsonEncode({'code': error.code, 'message': error.message}));
     } on FormatException {
+      if (isCameraAlarm) {
+        stderr.writeln('CCTV alarm ditolak: status=400 code=invalid_input');
+      }
       r.statusCode = 400;
       r.headers.contentType = ContentType.json;
       r.write(
