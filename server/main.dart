@@ -400,6 +400,199 @@ class Service {
     return decoded;
   }
 
+  /// Body alarm kamera. Kamera dapat mengirim JSON polos, atau
+  /// multipart/form-data berisi bagian JSON alarm plus foto bukti (JPEG/PNG)
+  /// bila lampiran gambar diaktifkan di kamera. Hasilnya disamakan dengan
+  /// payload JSON: field alarm di level atas, foto sebagai base64 di
+  /// 'snapshot' agar jalur penyimpanan foto yang sudah ada tetap dipakai.
+  Future<Json> _cameraAlarmBody(HttpRequest req) async {
+    final bytes = <int>[];
+    await for (final chunk in req.timeout(const Duration(seconds: 12))) {
+      if (bytes.length + chunk.length > 8000000) {
+        throw const ApiError(413, 'too_large', 'Data terlalu besar.');
+      }
+      bytes.addAll(chunk);
+    }
+    final contentType = req.headers.contentType;
+    if (contentType?.mimeType == 'multipart/form-data') {
+      final boundary = contentType?.parameters['boundary'];
+      if (boundary == null || boundary.isEmpty) {
+        throw const FormatException('Multipart tanpa boundary');
+      }
+      return _parseMultipartAlarm(bytes, boundary);
+    }
+    final raw = utf8.decode(bytes);
+    if (contentType?.mimeType == 'application/x-www-form-urlencoded') {
+      return Uri.splitQueryString(raw).cast<String, dynamic>();
+    }
+    final decoded = jsonDecode(raw);
+    if (decoded is! Json) throw const FormatException('Expected object');
+    return decoded;
+  }
+
+  Json _parseMultipartAlarm(List<int> bytes, String boundary) {
+    final delimiter = utf8.encode('--$boundary');
+    final result = <String, dynamic>{};
+    final summary = <String>[];
+    var cursor = _indexOfBytes(bytes, delimiter, 0);
+    while (cursor >= 0) {
+      final segmentStart = cursor + delimiter.length;
+      final next = _indexOfBytes(bytes, delimiter, segmentStart);
+      if (next < 0) break;
+      var segment = bytes.sublist(segmentStart, next);
+      cursor = next;
+      // Segmen penutup diawali '--'; abaikan.
+      if (segment.length >= 2 && segment[0] == 0x2d && segment[1] == 0x2d) {
+        continue;
+      }
+      // Buang CRLF pembuka dan CRLF penutup segmen.
+      if (segment.length >= 2 && segment[0] == 0x0d && segment[1] == 0x0a) {
+        segment = segment.sublist(2);
+      } else if (segment.isNotEmpty && segment[0] == 0x0a) {
+        segment = segment.sublist(1);
+      }
+      if (segment.length >= 2 &&
+          segment[segment.length - 2] == 0x0d &&
+          segment[segment.length - 1] == 0x0a) {
+        segment = segment.sublist(0, segment.length - 2);
+      } else if (segment.isNotEmpty && segment[segment.length - 1] == 0x0a) {
+        segment = segment.sublist(0, segment.length - 1);
+      }
+      var split = _indexOfBytes(segment, const [0x0d, 0x0a, 0x0d, 0x0a], 0);
+      var headerLength = 4;
+      if (split < 0) {
+        split = _indexOfBytes(segment, const [0x0a, 0x0a], 0);
+        headerLength = 2;
+      }
+      if (split < 0) continue;
+      final headers = latin1.decode(segment.sublist(0, split)).toLowerCase();
+      final body = segment.sublist(split + headerLength);
+      final name = RegExp(
+        r'(?:^|;)\s*name="([^"]*)"',
+      ).firstMatch(headers)?.group(1);
+      final filename = RegExp(
+        r'(?:^|;)\s*filename="([^"]*)"',
+      ).firstMatch(headers)?.group(1);
+      final partType = RegExp(
+        r'content-type:\s*([^\r\n;]+)',
+      ).firstMatch(headers)?.group(1)?.trim();
+      summary.add('${name ?? '-'}:${partType ?? '-'}:${body.length}');
+      final isImage =
+          (partType != null && partType.startsWith('image/')) ||
+          (filename != null &&
+              RegExp(r'\.(jpe?g|png)$').hasMatch(filename)) ||
+          (body.length >= 3 &&
+              body[0] == 0xff &&
+              body[1] == 0xd8 &&
+              body[2] == 0xff) ||
+          (body.length >= 4 &&
+              body[0] == 0x89 &&
+              body[1] == 0x50 &&
+              body[2] == 0x4e &&
+              body[3] == 0x47);
+      if (isImage) {
+        if (result['snapshot'] == null && body.length >= 100) {
+          result['snapshot'] = base64Encode(body);
+        }
+        continue;
+      }
+      final text = utf8.decode(body, allowMalformed: true).trim();
+      if (text.isEmpty) continue;
+      if (text.startsWith('{')) {
+        try {
+          final decoded = jsonDecode(text);
+          if (decoded is Json) {
+            decoded.forEach((key, value) {
+              if (key == 'snapshot' && result.containsKey('snapshot')) return;
+              result[key] = value;
+            });
+            continue;
+          }
+        } on FormatException {
+          // Bukan JSON utuh; perlakukan sebagai field teks di bawah.
+        }
+      }
+      if (text.startsWith('[') && name != null) {
+        try {
+          final decoded = jsonDecode(text);
+          if (decoded is List) {
+            result.putIfAbsent(name, () => decoded);
+            continue;
+          }
+        } on FormatException {
+          // Bukan JSON utuh; perlakukan sebagai field teks di bawah.
+        }
+      }
+      if (name != null) {
+        result.putIfAbsent(name, () => text);
+      } else if (text.contains('=')) {
+        try {
+          Uri.splitQueryString(text).forEach((key, value) {
+            result.putIfAbsent(key, () => value);
+          });
+        } on FormatException {
+          // Abaikan bagian yang tidak terbaca.
+        }
+      }
+    }
+    stderr.writeln('CCTV alarm multipart: parts=${summary.join(',')}');
+    // Samakan alias identitas bila kamera memakai nama field lain.
+    result.putIfAbsent('device_name', () => result['deviceName']);
+    result.putIfAbsent('ip', () => result['device_ip']);
+    result.putIfAbsent('mac', () => result['device_mac'] ?? result['mac_address']);
+    result.removeWhere((key, value) => value == null);
+    // Bila alarm datang sebagai field lepas (tanpa event_list), susun satu
+    // event dari field tersebut agar jalur pencatatan yang sama dipakai.
+    if (result['event_list'] is! List) {
+      final eventType =
+          result['event_type'] ?? result['eventType'] ?? result['type'];
+      final dateTime =
+          result['dateTime'] ??
+          result['date_time'] ??
+          result['time'] ??
+          result['timestamp'];
+      if (eventType is String && dateTime is String) {
+        result['event_list'] = [
+          {
+            'event_type': eventType,
+            'dateTime': dateTime,
+            if (result['direction'] != null)
+              'direction': result['direction'],
+            if (result['obj_num'] != null) 'obj_num': result['obj_num'],
+            if (result['track_id'] != null) 'track_id': result['track_id'],
+            if (result['camera'] != null) 'camera': result['camera'],
+          },
+        ];
+      }
+    }
+    // obj_num dari form field datang sebagai teks; ubah ke angka.
+    final events = result['event_list'];
+    if (events is List) {
+      for (final event in events) {
+        if (event is Json && event['obj_num'] is String) {
+          final parsed = int.tryParse(event['obj_num'] as String);
+          if (parsed != null) event['obj_num'] = parsed;
+        }
+      }
+    }
+    return result;
+  }
+
+  int _indexOfBytes(List<int> haystack, List<int> needle, int start) {
+    if (needle.isEmpty) return start;
+    for (var i = start; i + needle.length <= haystack.length; i++) {
+      var matched = true;
+      for (var j = 0; j < needle.length; j++) {
+        if (haystack[i + j] != needle[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return i;
+    }
+    return -1;
+  }
+
   String _text(Json body, String key, {int min = 1, int max = 150}) {
     final value = body[key];
     if (value is! String || value.trim().length < min || value.length > max) {
@@ -423,14 +616,16 @@ class Service {
           'Sumber kamera belum terdaftar.',
         );
       }
-      if (req.headers.contentType?.mimeType != 'application/json') {
+      final alarmMime = req.headers.contentType?.mimeType;
+      if (alarmMime != 'application/json' &&
+          alarmMime != 'multipart/form-data') {
         throw const ApiError(
           415,
           'unsupported_media_type',
-          'Alarm kamera harus dikirim sebagai JSON.',
+          'Alarm kamera harus dikirim sebagai JSON atau multipart.',
         );
       }
-      return store.recordVigiAlarm(await _body(req, maxBytes: 8000000));
+      return store.recordVigiAlarm(await _cameraAlarmBody(req));
     }
     if (method == 'POST' && path.startsWith('/api/camera/dahua/')) {
       final supplied = path.substring('/api/camera/dahua/'.length);
@@ -439,7 +634,7 @@ class Service {
           !_constantTimeTextEquals(supplied, cameraToken)) {
         throw const ApiError(403, 'forbidden', 'Sumber kamera belum terdaftar.');
       }
-      return store.recordDahuaAlarm(await _body(req, maxBytes: 8000000));
+      return store.recordDahuaAlarm(await _cameraAlarmBody(req));
     }
     if (method == 'POST' && path == '/api/camera/events') {
       if (cameraToken == null ||
