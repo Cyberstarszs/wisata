@@ -1876,8 +1876,6 @@ class _CameraOverviewState extends State<CameraOverview> {
     final alerts = (value['alerts'] as List? ?? const []).cast<Json>();
     final streams = (value['streams'] as List? ?? const []).cast<Json>();
     final trend = (value['trend'] as List? ?? const []).cast<Json>();
-    final comparison =
-        (value['comparison'] as Json?) ?? const <String, dynamic>{};
     final choices = cameras;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1944,8 +1942,8 @@ class _CameraOverviewState extends State<CameraOverview> {
             final width = (box.maxWidth - (columns - 1) * gap) / columns;
             final metrics = <(String, String, IconData)>[
               (
-                'Orang masuk',
-                '${totals['people'] ?? 0}',
+                'Orang terdeteksi',
+                '${totals['peopleDetected'] ?? totals['people'] ?? 0}',
                 Icons.people_outline_rounded,
               ),
               (
@@ -1954,8 +1952,8 @@ class _CameraOverviewState extends State<CameraOverview> {
                 Icons.person_search_outlined,
               ),
               (
-                'Kendaraan masuk',
-                '${totals['vehicles'] ?? 0}',
+                'Kendaraan terdeteksi',
+                '${totals['vehiclesDetected'] ?? totals['vehicles'] ?? 0}',
                 Icons.directions_car_outlined,
               ),
               (
@@ -1984,7 +1982,7 @@ class _CameraOverviewState extends State<CameraOverview> {
         Padding(
           padding: EdgeInsets.only(top: 7, bottom: 4),
           child: Text(
-            'Masuk dihitung dari Line Crossing berarah masuk. Deteksi area: orang ${totals['peopleInArea'] ?? 0}, kendaraan ${totals['vehiclesInArea'] ?? 0}. Arah belum diketahui: ${totals['unknownDirection'] ?? 0} event. Orang masuk adalah total lintasan. Pengunjung unik diperkirakan dari kemiripan penampilan foto deteksi tanpa pengenalan wajah: kemungkinan orang sama ${totals['repeatPeople'] ?? 0}, ragu-ragu ${totals['uncertainPeople'] ?? 0}, terperiksa foto ${totals['reidCheckedPeople'] ?? 0}, antre analisis ${totals['reidQueuedPeople'] ?? 0}. Kelompok bersamaan: ${totals['groupEvents'] ?? 0} event/${totals['groupPeople'] ?? 0} orang.${totals['insideWarning'] != null ? ' ${totals['insideWarning']}' : ''}${(totals['qualityWarnings'] as List?)?.isNotEmpty == true ? ' Peringatan kualitas foto: ${(totals['qualityWarnings'] as List).join(', ')}.' : ''}',
+            'Hitungan objek berasal dari event kamera. Pengunjung unik dan jumlah yang masih di dalam adalah perkiraan.',
             style: const TextStyle(color: muted, fontSize: 12),
           ),
         ),
@@ -2060,7 +2058,13 @@ class _CameraOverviewState extends State<CameraOverview> {
                               ),
                             ),
                             Text(
-                              '${alerts[i]['eventType'] ?? ''}${alerts[i]['direction'] == null ? (alerts[i]['category'] == 'Garis' ? ' · Arah belum diketahui' : '') : ' · ${_cameraDirectionLabel(alerts[i]['direction'])}'}${alerts[i]['objectCount'] is int ? ' · ${alerts[i]['objectCount']} objek' : ''}${alerts[i]['trackId'] != null ? ' · Track ${alerts[i]['trackId']}' : ''}${alerts[i]['reidStatus'] == 'likely_same' ? ' · Kemungkinan orang yang sama' : alerts[i]['reidStatus'] == 'uncertain' ? ' · Kemiripan ragu-ragu' : alerts[i]['reidStatus'] == 'new' ? ' · Orang baru' : ''}${alerts[i]['reidSimilarity'] is num ? ' · Mirip ${((alerts[i]['reidSimilarity'] as num) * 100).round()}%' : ''}',
+                              '${alerts[i]['eventType'] ?? ''}${alerts[i]['direction'] == null ? (alerts[i]['category'] == 'Garis' ? ' · Arah belum diketahui' : '') : ' · ${_cameraDirectionLabel(alerts[i]['direction'])}'}${alerts[i]['objectCount'] is int ? ' · ${alerts[i]['objectCount']} objek' : ''}${alerts[i]['trackId'] != null ? ' · Track ${alerts[i]['trackId']}' : ''}${alerts[i]['reidStatus'] == 'likely_same'
+                                  ? ' · Kemungkinan orang yang sama'
+                                  : alerts[i]['reidStatus'] == 'uncertain'
+                                  ? ' · Kemiripan ragu-ragu'
+                                  : alerts[i]['reidStatus'] == 'new'
+                                  ? ' · Orang baru'
+                                  : ''}${alerts[i]['reidSimilarity'] is num ? ' · Mirip ${((alerts[i]['reidSimilarity'] as num) * 100).round()}%' : ''}',
                               style: const TextStyle(
                                 color: muted,
                                 fontSize: 12,
@@ -2134,39 +2138,6 @@ class _CameraOverviewState extends State<CameraOverview> {
               ],
             ),
           ),
-        if (period != 'today') ...[
-          const SizedBox(height: 8),
-          _CameraMiniTrend(
-            title: 'Tiket terjual',
-            data: trend,
-            firstKey: 'tickets',
-            secondKey: 'parking',
-            firstLabel: 'Masuk',
-            secondLabel: 'Parkir',
-            firstColor: const Color(0xff1686c9),
-            secondColor: const Color(0xff63a89a),
-          ),
-          const SizedBox(height: 8),
-          _CameraMiniTrend(
-            title: 'Pendapatan',
-            data: trend,
-            firstKey: 'income',
-            firstLabel: 'Rp',
-            firstColor: const Color(0xff1686c9),
-            currency: true,
-          ),
-        ],
-        const SizedBox(height: 16),
-        title('Deteksi dan tiket'),
-        _CameraComparison(
-          people: totals['people'] as int? ?? 0,
-          tickets: totals['tickets'] as int? ?? 0,
-          vehicles: totals['vehicles'] as int? ?? 0,
-          parking: totals['parkingTickets'] as int? ?? 0,
-          peopleDifference: comparison['peopleDifference'] as int? ?? 0,
-          vehicleDifference: comparison['vehicleDifference'] as int? ?? 0,
-          comparison: comparison,
-        ),
         const SizedBox(height: 16),
         title('Kamera'),
         if (cameras.isEmpty)
@@ -2721,136 +2692,6 @@ class _CameraBiChart extends StatelessWidget {
   );
 }
 
-class _CameraMiniTrend extends StatelessWidget {
-  const _CameraMiniTrend({
-    required this.title,
-    required this.data,
-    required this.firstKey,
-    required this.firstLabel,
-    required this.firstColor,
-    this.secondKey,
-    this.secondLabel,
-    this.secondColor = const Color(0xff63a89a),
-    this.currency = false,
-  });
-  final String title, firstKey, firstLabel;
-  final String? secondKey, secondLabel;
-  final Color firstColor, secondColor;
-  final List<Json> data;
-  final bool currency;
-
-  @override
-  Widget build(BuildContext context) {
-    var maxValue = 1;
-    for (final row in data) {
-      final value = row[firstKey] as int? ?? 0;
-      if (value > maxValue) maxValue = value;
-      final other = row[secondKey] as int? ?? 0;
-      if (other > maxValue) maxValue = other;
-    }
-    final total = data.fold<int>(
-      0,
-      (sum, row) => sum + (row[firstKey] as int? ?? 0),
-    );
-    return Panel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(child: titleWidget(title)),
-              Text(
-                currency ? 'Rp${groupThousands('$total')}' : '$total',
-                style: const TextStyle(fontWeight: FontWeight.w700, color: ink),
-              ),
-            ],
-          ),
-          Row(
-            children: [
-              _LegendDot(color: firstColor, label: firstLabel),
-              if (secondKey != null) ...[
-                const SizedBox(width: 12),
-                _LegendDot(color: secondColor, label: secondLabel ?? ''),
-              ],
-            ],
-          ),
-          const SizedBox(height: 10),
-          if (data.every(
-            (row) =>
-                (row[firstKey] as int? ?? 0) == 0 &&
-                (row[secondKey] as int? ?? 0) == 0,
-          ))
-            const SizedBox(
-              height: 50,
-              child: Center(
-                child: Text('Belum ada data.', style: TextStyle(color: muted)),
-              ),
-            )
-          else
-            SizedBox(
-              height: 72,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    for (final row in data)
-                      SizedBox(
-                        width: 38,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            Expanded(
-                              child: Align(
-                                alignment: Alignment.bottomCenter,
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  crossAxisAlignment: CrossAxisAlignment.end,
-                                  children: [
-                                    _miniBar(
-                                      row[firstKey] as int? ?? 0,
-                                      maxValue,
-                                      firstColor,
-                                    ),
-                                    if (secondKey != null) ...[
-                                      const SizedBox(width: 2),
-                                      _miniBar(
-                                        row[secondKey] as int? ?? 0,
-                                        maxValue,
-                                        secondColor,
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '${row['label']}'.substring(8),
-                              style: const TextStyle(fontSize: 9, color: muted),
-                            ),
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _miniBar(int value, int max, Color color) => Container(
-    width: 7,
-    height: value == 0 ? 2 : 48 * value / max,
-    decoration: BoxDecoration(
-      color: color,
-      borderRadius: BorderRadius.circular(3),
-    ),
-  );
-}
-
 class _LegendDot extends StatelessWidget {
   const _LegendDot({required this.color, required this.label});
   final Color color;
@@ -2867,72 +2708,6 @@ class _LegendDot extends StatelessWidget {
       ),
       const SizedBox(width: 5),
       Text(label, style: const TextStyle(color: muted, fontSize: 12)),
-    ],
-  );
-}
-
-class _CameraComparison extends StatelessWidget {
-  const _CameraComparison({
-    required this.people,
-    required this.tickets,
-    required this.vehicles,
-    required this.parking,
-    required this.peopleDifference,
-    required this.vehicleDifference,
-    required this.comparison,
-  });
-  final int people, tickets, vehicles, parking;
-  final int peopleDifference, vehicleDifference;
-  final Json comparison;
-  @override
-  Widget build(BuildContext context) => Panel(
-    child: Column(
-      children: [
-        _line(
-          'Orang · tiket masuk',
-          people,
-          tickets,
-          peopleDifference,
-          comparison['peopleRatio'],
-        ),
-        const Divider(height: 18),
-        _line(
-          'Kendaraan · tiket parkir',
-          vehicles,
-          parking,
-          vehicleDifference,
-          comparison['vehicleRatio'],
-        ),
-      ],
-    ),
-  );
-  Widget _line(
-    String label,
-    int detected,
-    int sold,
-    int difference,
-    Object? ratio,
-  ) => Row(
-    children: [
-      Expanded(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              label,
-              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
-            ),
-            Text(
-              'Deteksi $detected · terjual $sold · selisih ${difference > 0 ? '+' : ''}$difference',
-              style: const TextStyle(color: muted, fontSize: 12),
-            ),
-          ],
-        ),
-      ),
-      Text(
-        ratio is num ? '${(ratio * 100).toStringAsFixed(0)}%' : '—',
-        style: const TextStyle(fontWeight: FontWeight.w700, color: ink),
-      ),
     ],
   );
 }

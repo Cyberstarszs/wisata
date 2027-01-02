@@ -3565,10 +3565,6 @@ class TicketStore {
 
     String? metricFor(Json row) {
       if (isLineCrossing(row)) {
-        final configuredRole = configFor(row)?['role'];
-        if (configuredRole == 'people' || configuredRole == 'vehicles') {
-          return configuredRole as String;
-        }
         final eventType =
             row['eventType']?.toString().trim().toUpperCase() ?? '';
         if (eventType.contains('PEOPLE') || eventType.contains('HUMAN')) {
@@ -3576,6 +3572,10 @@ class TicketStore {
         }
         if (eventType.contains('VEHICLE') || eventType.contains('CAR')) {
           return 'vehicles';
+        }
+        final configuredRole = configFor(row)?['role'];
+        if (configuredRole == 'people' || configuredRole == 'vehicles') {
+          return configuredRole as String;
         }
         return null;
       }
@@ -3679,6 +3679,12 @@ class TicketStore {
     final selectedEvents = alerts
         .where((row) => metricFor(row) != null)
         .toList();
+    final peopleDetected = selectedEvents
+        .where((row) => metricFor(row) == 'people')
+        .fold<int>(0, (sum, row) => sum + countFor(row));
+    final vehiclesDetected = selectedEvents
+        .where((row) => metricFor(row) == 'vehicles')
+        .fold<int>(0, (sum, row) => sum + countFor(row));
     final peopleDetections = selectedEvents
         .where(
           (row) =>
@@ -3837,20 +3843,10 @@ class TicketStore {
       trend.add({
         'label': label,
         'people': dayAlerts
-            .where(
-              (row) =>
-                  metricFor(row) == 'people' &&
-                  isLineCrossing(row) &&
-                  directionFor(row) == 'in',
-            )
+            .where((row) => metricFor(row) == 'people')
             .fold<int>(0, (sum, row) => sum + countFor(row)),
         'vehicles': dayAlerts
-            .where(
-              (row) =>
-                  metricFor(row) == 'vehicles' &&
-                  isLineCrossing(row) &&
-                  directionFor(row) == 'in',
-            )
+            .where((row) => metricFor(row) == 'vehicles')
             .fold<int>(0, (sum, row) => sum + countFor(row)),
         'tickets': dayPaid
             .where((row) => row['category'] == null)
@@ -3935,6 +3931,7 @@ class TicketStore {
       ],
       'totals': {
         'people': peopleDetections,
+        'peopleDetected': peopleDetected,
         'uniquePeopleEstimate': uniquePeopleEstimate,
         'repeatPeople': repeatPeople,
         'uncertainPeople': uncertainPeople,
@@ -3948,6 +3945,7 @@ class TicketStore {
         'groupPeople': groupPeople,
         'qualityWarnings': qualityWarnings,
         'vehicles': vehicleDetections,
+        'vehiclesDetected': vehiclesDetected,
         'peopleInArea': peopleInArea,
         'vehiclesInArea': vehiclesInArea,
         'peopleOut': peopleOut,

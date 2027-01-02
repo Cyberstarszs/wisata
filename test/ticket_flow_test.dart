@@ -500,22 +500,40 @@ void main() {
             'obj_num': 2,
             'direction': 'in',
           },
+          {
+            'event_type': 'Line Crossing PEOPLE',
+            'dateTime': vigiTime,
+            'track_id': 'track-unmapped-people',
+            'obj_num': 2,
+            'direction': 'in',
+          },
+          {
+            'event_type': 'Line Crossing VEHICLE',
+            'dateTime': vigiTime,
+            'track_id': 'track-unmapped-vehicle',
+            'obj_num': 3,
+            'direction': 'out',
+          },
         ],
       },
     );
     expect(otherCamera.statusCode, 200, reason: otherCamera.body);
-    expect((jsonDecode(otherCamera.body) as Map)['accepted'], 1);
+    expect((jsonDecode(otherCamera.body) as Map)['accepted'], 3);
     final summary = await app.get('/api/camera/summary?period=today', owner);
     expect(summary.statusCode, 200, reason: summary.body);
     final data = jsonDecode(summary.body) as Map<String, dynamic>;
-    expect((data['totals'] as Map)['people'], 2, reason: summary.body);
+    expect((data['totals'] as Map)['people'], 5, reason: summary.body);
+    expect((data['totals'] as Map)['peopleDetected'], 10);
+    expect((data['totals'] as Map)['vehiclesDetected'], 3);
+    expect((data['totals'] as Map)['uniquePeopleEstimate'], 5);
+    expect((data['totals'] as Map)['peopleInsideEstimate'], 2);
     expect((data['totals'] as Map)['peopleInArea'], 2);
-    expect((data['totals'] as Map)['unknownDirection'], 1);
+    expect((data['totals'] as Map)['unknownDirection'], 0);
     expect((data['totals'] as Map)['peopleOut'], 3);
     expect((data['totals'] as Map)['vehicles'], 0);
     final alerts = (data['alerts'] as List).cast<Map>();
     expect(alerts.any((row) => row['trackId'] == 'track-42'), isTrue);
-    expect(alerts.where((row) => row['category'] == 'Garis').length, 4);
+    expect(alerts.where((row) => row['category'] == 'Garis').length, 6);
     expect(
       alerts.any((row) => row['cameraName'] == 'Gerbang pengunjung'),
       isTrue,
