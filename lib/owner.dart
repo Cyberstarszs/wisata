@@ -1939,7 +1939,7 @@ class _CameraOverviewState extends State<CameraOverview> {
                 ? 2
                 : box.maxWidth < 700
                 ? 3
-                : 5;
+                : 4;
             const gap = 8.0;
             final width = (box.maxWidth - (columns - 1) * gap) / columns;
             final metrics = <(String, String, IconData)>[
@@ -1962,21 +1962,6 @@ class _CameraOverviewState extends State<CameraOverview> {
                 'Masih di dalam (perkiraan)',
                 '${totals['peopleInsideEstimate'] ?? 0}',
                 Icons.meeting_room_outlined,
-              ),
-              (
-                'Tiket masuk lunas',
-                '${totals['tickets'] ?? 0}',
-                Icons.confirmation_number_outlined,
-              ),
-              (
-                'Parkir lunas',
-                '${totals['parkingTickets'] ?? 0}',
-                Icons.local_parking_rounded,
-              ),
-              (
-                'Pendapatan',
-                'Rp${groupThousands('${totals['income'] ?? 0}')}',
-                Icons.payments_outlined,
               ),
             ];
             return Wrap(
