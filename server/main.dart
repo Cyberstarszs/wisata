@@ -960,6 +960,10 @@ class Service {
       require('owner');
       return store.correctCameraReid(await _body(req), session.user);
     }
+    if (method == 'POST' && path == '/api/camera/labels') {
+      require('owner');
+      return store.recordCameraLabelledPair(await _body(req), session.user);
+    }
     if (method == 'GET' && path == '/api/camera/tests') {
       require('owner');
       return {'runs': store.cameraTestRuns()};

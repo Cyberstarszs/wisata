@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
 
+import 'camera_ai_logic.dart';
 import 'camera_logic.dart';
 import 'mysql_persistence.dart';
 
@@ -3354,15 +3355,39 @@ class TicketStore {
         if (index < 0) break;
         final row = {..._cameraAlerts[index]};
         List<double>? fingerprint;
+        List<double>? fingerprintV2;
         Json imageQuality = {'status': 'unreadable'};
         try {
+          // One shared analysis path for VIGI people and Dahua
+          // vehicles: crop from the shared-model detection box when
+          // present, centre fallback only without a detection.
+          final detection = parseSharedDetection(
+            row['detection'] is Json ? row['detection'] as Json : null,
+            sourceCamera: cameraIdentity(row),
+            kind: (row['eventType']?.toString().toUpperCase() ?? '')
+                    .contains('VEHICLE')
+                ? 'vehicles'
+                : 'people',
+          );
+          final cropBox = detection['cropBox'];
+          if (cropBox is Json) row['bbox'] = cropBox;
+          row['detectionStatus'] = detection['status'];
+          row['detectedObjectCount'] = detection['count'];
           final profile = _appearanceProfile(
             File(row['imagePath'] as String).readAsBytesSync(),
             bbox: row['bbox'] is Json ? row['bbox'] as Json : null,
           );
           fingerprint = profile.fingerprint;
+          fingerprintV2 = profile.fingerprintV2;
           imageQuality = profile.quality;
         } catch (_) {}
+        final gate = cameraQualityGate(imageQuality);
+        imageQuality = {
+          ...imageQuality,
+          'gate': gate.gate,
+          'weight': gate.weight,
+          'gateReason': gate.reason,
+        };
         Json? bestMatch;
         var bestSimilarity = 0.0;
         var matchPhotoCount = 0;
@@ -3375,9 +3400,28 @@ class TicketStore {
             // Only earlier people line-crossings; never area detections
             // and never events from the future relative to this row.
             if (!isReidCandidate(previous, row)) continue;
-            final similarity = _fingerprintSimilarity(
-              fingerprint,
-              previous['appearanceFingerprint'],
+            // Prefer the HSV fingerprint; legacy rows compare on RGB.
+            final appearance =
+                fingerprintV2 != null &&
+                    previous['appearanceFingerprintV2'] is List
+                ? cosineSimilarity(
+                    fingerprintV2,
+                    previous['appearanceFingerprintV2'],
+                  )
+                : _fingerprintSimilarity(
+                    fingerprint,
+                    previous['appearanceFingerprint'],
+                  );
+            final previousAt = cameraOccurredAt(previous);
+            final similarity = combinedReidScore(
+              appearance: appearance,
+              timeGap: previousAt == null
+                  ? cameraReidWindow
+                  : parsedTime.difference(previousAt).abs(),
+              sameCamera:
+                  cameraIdentity(previous).toLowerCase() ==
+                  cameraIdentity(row).toLowerCase(),
+              qualityWeight: gate.weight,
             );
             final key =
                 previous['visitorKey']?.toString() ?? previous['id'].toString();
@@ -3405,11 +3449,11 @@ class TicketStore {
         final uncertainThreshold = (sameThreshold - 0.10)
             .clamp(0.70, 0.95)
             .toDouble();
-        row['reidStatus'] = fingerprint == null
+        row['reidStatus'] = fingerprint == null || gate.gate == 'reject'
             ? 'no_image'
             : bestSimilarity >= sameThreshold
             ? 'likely_same'
-            : bestSimilarity >= uncertainThreshold
+            : bestSimilarity >= uncertainThreshold || gate.gate == 'low'
             ? 'uncertain'
             : 'new';
         if (row['reidStatus'] == 'likely_same' &&
@@ -3431,6 +3475,9 @@ class TicketStore {
             bestSimilarity.toStringAsFixed(4),
           );
           row['appearanceFingerprint'] = fingerprint;
+          if (fingerprintV2 != null) {
+            row['appearanceFingerprintV2'] = fingerprintV2;
+          }
         }
         final rows = [..._cameraAlerts];
         final currentIndex = rows.indexWhere((item) => item['id'] == row['id']);
@@ -4105,7 +4152,8 @@ class TicketStore {
             'representative': {
               for (final entry in group.representative.entries)
                 if (entry.key != 'imagePath' &&
-                    entry.key != 'appearanceFingerprint')
+                    entry.key != 'appearanceFingerprint' &&
+                    entry.key != 'appearanceFingerprintV2')
                   entry.key: entry.value,
               'hasImage': group.representative['imagePath'] is String,
               'cameraName':
@@ -4120,7 +4168,8 @@ class TicketStore {
           {
             for (final entry in row.entries)
               if (entry.key != 'imagePath' &&
-                  entry.key != 'appearanceFingerprint')
+                  entry.key != 'appearanceFingerprint' &&
+                    entry.key != 'appearanceFingerprintV2')
                 entry.key: entry.value,
             'hasImage': row['imagePath'] is String,
             'cameraName': configFor(row)?['name'] ?? cameraIdentity(row),
@@ -4158,12 +4207,30 @@ class TicketStore {
         'peopleInsideAvailable': insideAvailable,
         'unknownObjectCountEvents': unknownObjectCountEvents,
         'countIsEstimate': unknownObjectCountEvents > 0 || unknownDirection > 0,
+        'peopleLabel': peopleLine.unknownDirection > 0
+            ? 'Lintasan garis terdeteksi'
+            : 'Orang masuk terkonfirmasi',
+        'sharedModelStatus': selectedEvents.any(
+              (row) => row['detectionStatus'] == 'ok',
+            )
+            ? 'ok'
+            : 'model_unavailable',
+        'directionEstimate': _directionEstimateSummary(selectedEvents),
         'tickets': peopleSold,
         'parkingTickets': parkingSold,
         'admissionIncome': admissionIncome,
         'parkingIncome': parkingIncome,
         'income': admissionIncome + parkingIncome,
       },
+      'calibration': calibrateThresholds([
+        for (final pair
+            in (_settings['cameraLabelledPairs'] as List? ?? const []))
+          if (pair is Json && pair['similarity'] is num)
+            LabelledPair(
+              (pair['similarity'] as num).toDouble(),
+              pair['samePerson'] == true,
+            ),
+      ]),
       'testRuns': (_settings['cameraTestRuns'] as List? ?? const [])
           .whereType<Json>()
           .toList(),
@@ -4192,13 +4259,46 @@ class TicketStore {
     };
   }
 
+  /// Records one labelled field-test pair for threshold calibration.
+  Json recordCameraLabelledPair(Json input, String actor) {
+    final similarity = (input['similarity'] as num?)?.toDouble();
+    if (similarity == null || similarity < 0 || similarity > 1) {
+      throw const ApiError(422, 'invalid_label', 'Label tidak valid.');
+    }
+    final pairs = [
+      ...((_settings['cameraLabelledPairs'] as List? ?? const [])
+          .whereType<Json>()),
+      {
+        'similarity': similarity,
+        'samePerson': input['samePerson'] == true,
+        'scenario': input['scenario']?.toString() ?? '',
+        'actor': actor,
+        'recordedAt': DateTime.now().toUtc().toIso8601String(),
+      },
+    ];
+    _commit(
+      _tickets,
+      settings: {..._settings, 'cameraLabelledPairs': pairs},
+    );
+    return {
+      'ok': true,
+      'calibration': calibrateThresholds([
+        for (final pair in pairs)
+          LabelledPair(
+            (pair['similarity'] as num).toDouble(),
+            pair['samePerson'] == true,
+          ),
+      ]),
+    };
+  }
+
   Future<void> close() async {
     _lock.closeSync();
     await _persistence?.close();
   }
 }
 
-({List<double>? fingerprint, Json quality}) _appearanceProfile(
+({List<double>? fingerprint, List<double>? fingerprintV2, Json quality}) _appearanceProfile(
   List<int> bytes, {
   Json? bbox,
 }) {
@@ -4207,6 +4307,7 @@ class TicketStore {
     if (decoded == null || decoded.width < 32 || decoded.height < 32)
       return (
         fingerprint: null,
+        fingerprintV2: null,
         quality: {
           'status': 'too_small',
           'width': decoded?.width ?? 0,
@@ -4246,6 +4347,7 @@ class TicketStore {
     );
     // Three horizontal body bands, each with a 4x4x4 RGB histogram.
     final vector = List<double>.filled(3 * 64, 0);
+    final hsvVector = List<double>.filled(hsvFingerprintLength, 0);
     var samples = 0;
     var brightness = 0.0;
     for (var y = y0; y < y1; y += 3) {
@@ -4256,6 +4358,10 @@ class TicketStore {
         final g = min(3, (pixel.g.toInt() * 4) ~/ 256);
         final b = min(3, (pixel.b.toInt() * 4) ~/ 256);
         vector[band * 64 + r * 16 + g * 4 + b] += 1;
+        // Shared-path HSV fingerprint: same crop for VIGI people and
+        // Dahua vehicles, more tolerant of lighting than raw RGB.
+        hsvVector[band * 54 +
+            hsvBin(pixel.r, pixel.g, pixel.b)] += 1;
         brightness += (pixel.r + pixel.g + pixel.b) / 3;
         samples++;
       }
@@ -4263,6 +4369,7 @@ class TicketStore {
     if (samples < 100)
       return (
         fingerprint: null,
+        fingerprintV2: null,
         quality: {
           'status': 'too_small',
           'width': decoded.width,
@@ -4270,9 +4377,13 @@ class TicketStore {
         },
       );
     final norm = sqrt(vector.fold<double>(0, (sum, v) => sum + v * v));
+    final hsvNorm = sqrt(
+      hsvVector.fold<double>(0, (sum, v) => sum + v * v),
+    );
     if (norm == 0)
       return (
         fingerprint: null,
+        fingerprintV2: null,
         quality: {
           'status': 'blank',
           'width': decoded.width,
@@ -4285,6 +4396,12 @@ class TicketStore {
       fingerprint: [
         for (final v in vector) double.parse((v / norm).toStringAsFixed(6)),
       ],
+      fingerprintV2: hsvNorm == 0
+          ? null
+          : [
+              for (final v in hsvVector)
+                double.parse((v / hsvNorm).toStringAsFixed(6)),
+            ],
       quality: {
         'status': avgBrightness < 35
             ? 'too_dark'
@@ -4298,10 +4415,11 @@ class TicketStore {
         'height': decoded.height,
         'personWidthRatio': double.parse(personWidthRatio.toStringAsFixed(3)),
         'usedBoundingBox': hasBox,
+        'cropSource': hasBox ? 'detection_box' : 'centre_fallback',
       },
     );
   } catch (_) {
-    return (fingerprint: null, quality: {'status': 'unreadable'});
+    return (fingerprint: null, fingerprintV2: null, quality: {'status': 'unreadable'});
   }
 }
 
@@ -4312,4 +4430,47 @@ double _fingerprintSimilarity(Object? a, Object? b) {
     dot += (a[i] as num).toDouble() * (b[i] as num).toDouble();
   }
   return dot.clamp(0, 1).toDouble();
+}
+
+
+/// Direction estimates from ordered bbox centres per visitor/track.
+/// Sparse alarm photos: estimate only, never confirmed in/out.
+Json _directionEstimateSummary(List<Json> rows) {
+  final byKey = <String, List<Json>>{};
+  for (final row in rows) {
+    if (bboxCentre(row) == null) continue;
+    final key =
+        effectiveVisitorKey(row) ??
+        row['trackId']?.toString() ??
+        row['id']?.toString() ??
+        '';
+    if (key.isEmpty) continue;
+    (byKey[key] ??= []).add(row);
+  }
+  var estimatedIn = 0, estimatedOut = 0, unknown = 0;
+  for (final group in byKey.values) {
+    group.sort((a, b) {
+      final at = cameraOccurredAt(a);
+      final bt = cameraOccurredAt(b);
+      if (at == null || bt == null) return 0;
+      return at.compareTo(bt);
+    });
+    final estimate = estimateDirectionFromPositions([
+      for (final row in group) bboxCentre(row)!,
+    ]);
+    switch (estimate.direction) {
+      case 'in':
+        estimatedIn++;
+      case 'out':
+        estimatedOut++;
+      default:
+        unknown++;
+    }
+  }
+  return {
+    'estimatedIn': estimatedIn,
+    'estimatedOut': estimatedOut,
+    'unknown': unknown,
+    'basis': 'Perkiraan urutan posisi foto alarm; bukan arah kamera.',
+  };
 }

@@ -621,7 +621,7 @@ class _OwnerOverviewState extends State<OwnerOverview> {
                 children: [
                   Expanded(
                     child: _CameraMetric(
-                      label: 'Orang masuk',
+                      label: 'Lintasan orang',
                       value: peopleCamera == 0 ? '—' : '$peopleCamera',
                     ),
                   ),

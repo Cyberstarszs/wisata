@@ -66,6 +66,11 @@ String? cameraDirectionOf(CameraJson row) {
 }
 
 int? cameraObjectCountKnown(CameraJson row) {
+  // Shared-model detection count (VIGI + Dahua) is a known count only
+  // when the model actually ran; model_unavailable stays an estimate.
+  if (row['detectionStatus'] == 'ok' && row['detectedObjectCount'] is num) {
+    return (row['detectedObjectCount'] as num).toInt();
+  }
   final value = row['objectCount'] ?? row['obj_num'] ?? row['objNum'];
   final parsed = value is int
       ? value
@@ -293,7 +298,11 @@ int uniquePeopleEstimate(List<CameraJson> lineRows) {
         matched != null &&
         matched.isNotEmpty) {
       visitorKeys.add(matched);
-    } else if (status == 'no_image' || status == 'queued') {
+    } else if (status == 'no_image' ||
+        status == 'queued' ||
+        status == 'uncertain') {
+      // Uncertain without a matched candidate (e.g. low-quality photo
+      // gate) also must not invent a new unique visitor.
       // Not yet through the appearance discriminator (or no photo to
       // compare): never invent a new unique visitor. Fold into a nearby
       // crossing when there is one, otherwise stay uncounted for now.
