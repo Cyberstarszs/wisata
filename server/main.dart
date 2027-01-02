@@ -407,11 +407,26 @@ class Service {
   /// 'snapshot' agar jalur penyimpanan foto yang sudah ada tetap dipakai.
   Future<Json> _cameraAlarmBody(HttpRequest req) async {
     final bytes = <int>[];
-    await for (final chunk in req.timeout(const Duration(seconds: 12))) {
-      if (bytes.length + chunk.length > 8000000) {
-        throw const ApiError(413, 'too_large', 'Data terlalu besar.');
+    Object? readError;
+    StackTrace? readStack;
+    try {
+      await for (final chunk in req.timeout(const Duration(seconds: 12))) {
+        if (bytes.length + chunk.length > 8000000) {
+          throw const ApiError(413, 'too_large', 'Data terlalu besar.');
+        }
+        bytes.addAll(chunk);
       }
-      bytes.addAll(chunk);
+    } on HttpException catch (error, stack) {
+      // Kamera/koneksi kadang memutus body multipart di tengah foto
+      // (teramati 2 Jan 2027: contentLength 40-64 KB, koneksi tertutup
+      // sebelum body utuh). Byte yang sudah diterima jangan dibuang:
+      // bagian event JSON biasanya tiba lebih dulu dan masih bisa
+      // diselamatkan di bawah, walau foto buktinya tidak utuh.
+      readError = error;
+      readStack = stack;
+    } on TimeoutException catch (error, stack) {
+      readError = error;
+      readStack = stack;
     }
     final contentType = req.headers.contentType;
     if (contentType?.mimeType == 'multipart/form-data') {
@@ -419,7 +434,23 @@ class Service {
       if (boundary == null || boundary.isEmpty) {
         throw const FormatException('Multipart tanpa boundary');
       }
-      return _parseMultipartAlarm(bytes, boundary);
+      final parsed = _parseMultipartAlarm(bytes, boundary);
+      if (readError != null) {
+        final events = parsed['event_list'];
+        if (events is List && events.isNotEmpty) {
+          stderr.writeln(
+            'CCTV alarm multipart terputus: diterima=${bytes.length} '
+            'dari contentLength=${req.contentLength}; event diselamatkan '
+            'dari bagian yang utuh, foto tidak utuh tidak disimpan.',
+          );
+          return parsed;
+        }
+        Error.throwWithStackTrace(readError, readStack ?? StackTrace.current);
+      }
+      return parsed;
+    }
+    if (readError != null) {
+      Error.throwWithStackTrace(readError, readStack ?? StackTrace.current);
     }
     final raw = utf8.decode(bytes);
     if (contentType?.mimeType == 'application/x-www-form-urlencoded') {
