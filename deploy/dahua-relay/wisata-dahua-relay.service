@@ -1,0 +1,20 @@
+[Unit]
+Description=Relay event Tripwire Dahua ke Wisata API
+After=network-online.target wisata-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/wisata/server.env
+EnvironmentFile=-/etc/wisata/dahua-relay.env
+ExecStart=/usr/bin/python3 /opt/wisata/dahua-relay/dahua_relay.py
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=78
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
