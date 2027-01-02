@@ -36,7 +36,7 @@ web_stage="$DEPLOY_DIR/build/web.next-$stamp"
 
 install -d -m 0755 "$DEPLOY_DIR/build" "$web_stage"
 cp -a "$REPO_DIR/deploy/web/." "$web_stage/"
-for file in main.dart store.dart mysql_persistence.dart pubspec.yaml schema.sql; do
+for file in main.dart store.dart camera_logic.dart mysql_persistence.dart pubspec.yaml schema.sql; do
   install -m 0644 "$REPO_DIR/server/$file" "$DEPLOY_DIR/$file"
 done
 cp -p "$BIN" "$bin_backup"

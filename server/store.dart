@@ -6,43 +6,10 @@ import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
 
+import 'camera_logic.dart';
 import 'mysql_persistence.dart';
 
 typedef Json = Map<String, dynamic>;
-
-String _cameraIdentity(Json row) {
-  for (final key in ['deviceName', 'deviceIp', 'deviceMac']) {
-    final value = row[key];
-    if (value is String && value.trim().isNotEmpty) return value.trim();
-  }
-  return row['source']?.toString().trim() ?? '';
-}
-
-String _cameraEventKey(Json row) => [
-  (row['deviceMac'] ?? row['deviceIp'] ?? _cameraIdentity(row))
-      .toString()
-      .trim()
-      .toLowerCase(),
-  row['occurredAt']?.toString() ?? '',
-  row['eventType']?.toString().trim().toUpperCase() ?? '',
-  row['category']?.toString().trim().toUpperCase() ?? '',
-  row['direction']?.toString().trim().toUpperCase() ?? '',
-  row['trackId']?.toString() ?? '',
-  row['objectCount']?.toString() ?? '',
-].join('|');
-
-List<Json> _uniqueCameraAlerts(Iterable<Json> rows) {
-  final byKey = <String, Json>{};
-  for (final row in rows) {
-    final key = _cameraEventKey(row);
-    final previous = byKey[key];
-    if (previous == null ||
-        (previous['deviceName'] == null && row['deviceName'] != null)) {
-      byKey[key] = row;
-    }
-  }
-  return byKey.values.toList();
-}
 
 class ApiError implements Exception {
   const ApiError(this.status, this.code, this.message);
@@ -144,7 +111,7 @@ class TicketStore {
               row['source']?.toString().trim().toLowerCase() != 'kamera pantai',
         )
         .toList();
-    _cameraAlerts = _uniqueCameraAlerts(
+    _cameraAlerts = uniqueCameraAlerts(
       ((state['cameraAlerts'] as List?) ?? [])
           .cast<Json>()
           .where(
@@ -154,7 +121,7 @@ class TicketStore {
           )
           .map(
             (row) => row['source'] == 'VIGI C320I'
-                ? <String, dynamic>{...row, 'source': _cameraIdentity(row)}
+                ? <String, dynamic>{...row, 'source': cameraIdentity(row)}
                 : row,
           ),
     );
@@ -1641,35 +1608,23 @@ class TicketStore {
     final finishedAt = DateTime.parse(_now()).toUtc();
     final source = run['source'] as String;
     bool belongs(Json row) {
-      final identity = _cameraIdentity(row).toLowerCase();
+      final identity = cameraIdentity(row).toLowerCase();
       return identity == source.toLowerCase() ||
           row['deviceName']?.toString().toLowerCase() == source.toLowerCase() ||
           row['deviceIp']?.toString().toLowerCase() == source.toLowerCase() ||
           row['deviceMac']?.toString().toLowerCase() == source.toLowerCase();
     }
 
-    final result = _cameraAlerts
-        .where((row) {
-          if (!belongs(row)) return false;
-          final type = row['eventType']?.toString().toLowerCase() ?? '';
-          final lineCrossing =
-              type.contains('line') || row['category'] == 'Garis';
-          final direction = row['direction']?.toString().trim().toLowerCase();
-          final at = DateTime.tryParse(
-            row['occurredAt']?.toString() ?? '',
-          )?.toUtc();
-          return lineCrossing &&
-              (direction == 'in' ||
-                  direction == 'masuk' ||
-                  direction == 'entry') &&
-              at != null &&
-              !at.isBefore(startedAt) &&
-              !at.isAfter(finishedAt);
-        })
-        .fold<int>(0, (sum, row) {
-          final count = row['objectCount'];
-          return sum + (count is int && count >= 0 ? count : 1);
-        });
+    // Same counting rule as the summary: explicit entries plus
+    // unknown-direction crossings inside the test window; explicit exits
+    // are excluded. Unknown direction is reported, never guessed as entry.
+    final windowRows = _cameraAlerts.where((row) {
+      if (!belongs(row) || !isCameraLineCrossing(row)) return false;
+      final at = cameraOccurredAt(row);
+      return at != null && !at.isBefore(startedAt) && !at.isAfter(finishedAt);
+    }).toList();
+    final counts = countLineCrossings(windowRows);
+    final result = counts.counted;
     final note = input['note'] is String
         ? (input['note'] as String).trim()
         : '';
@@ -1685,6 +1640,16 @@ class TicketStore {
       'finishedAt': finishedAt.toIso8601String(),
       'status': 'finished',
       'result': result,
+      'confirmedIn': counts.confirmedIn,
+      'unknownDirection': counts.unknownDirection,
+      'out': counts.out,
+      'countingRule':
+          'Lintasan garis dalam jendela uji: masuk terkonfirmasi + arah '
+          'belum diketahui; keluar terkonfirmasi tidak dihitung.',
+      'directionLimitation': counts.unknownDirection > 0
+          ? 'Kamera tidak mengirim arah pada sebagian lintasan, jadi hasil '
+                'adalah jumlah lintasan, bukan bukti semua masuk.'
+          : null,
       'difference': result - (run['target'] as int),
       if (note.isNotEmpty) 'note': note,
       'finishedBy': owner,
@@ -3062,30 +3027,32 @@ class TicketStore {
     return null;
   }
 
+  String? _cameraEncodedImage(Json raw, Json input) =>
+      _findCameraValue(raw, [
+        'image',
+        'image_data',
+        'imagedata',
+        'snapshot',
+        'picture',
+        'pic',
+        'jpeg',
+        'jpg',
+        'base64',
+      ]) ??
+      _findCameraValue(input, [
+        'image',
+        'image_data',
+        'imagedata',
+        'snapshot',
+        'picture',
+        'pic',
+        'jpeg',
+        'jpg',
+        'base64',
+      ]);
+
   String? _saveCameraImage(String eventId, Json raw, Json input) {
-    final encoded =
-        _findCameraValue(raw, [
-          'image',
-          'image_data',
-          'imagedata',
-          'snapshot',
-          'picture',
-          'pic',
-          'jpeg',
-          'jpg',
-          'base64',
-        ]) ??
-        _findCameraValue(input, [
-          'image',
-          'image_data',
-          'imagedata',
-          'snapshot',
-          'picture',
-          'pic',
-          'jpeg',
-          'jpg',
-          'base64',
-        ]);
+    final encoded = _cameraEncodedImage(raw, input);
     if (encoded == null || encoded.length < 100 || encoded.length > 7000000) {
       return null;
     }
@@ -3190,7 +3157,9 @@ class TicketStore {
         0,
         min(eventType.trim().length, 100),
       );
-      final objectCount = raw['obj_num'];
+      final objectCount = cameraObjectCountKnown({
+        'objectCount': raw['obj_num'] ?? raw['objNum'] ?? raw['object_count'],
+      });
       final trackId = _findCameraValue(raw, [
         'track_id',
         'trackid',
@@ -3212,12 +3181,43 @@ class TicketStore {
           : null;
       final rawCamera = raw['camera']?.toString() ?? '';
       final cleanCamera = rawCamera.substring(0, min(rawCamera.length, 80));
+      final cameraEventId = _findCameraValue(raw, [
+        'event_id',
+        'eventid',
+        'alarm_id',
+        'alarmid',
+        'uuid',
+      ]);
+      final cleanCameraEventId = cameraEventId?.substring(
+        0,
+        min(cameraEventId.length, 80),
+      );
+      Json? bbox;
+      for (final key in [
+        'bbox',
+        'bounding_box',
+        'boundingBox',
+        'rect',
+        'object_rect',
+        'target_rect',
+      ]) {
+        if (raw[key] is Json) bbox = raw[key] as Json;
+        if (raw[key] is List && (raw[key] as List).length >= 4) {
+          final v = raw[key] as List;
+          bbox = {'x': v[0], 'y': v[1], 'w': v[2], 'h': v[3]};
+        }
+      }
+      final imageHash = cameraImageHash(_cameraEncodedImage(raw, input));
       final eventId = [
         cleanMac ?? cleanIp ?? source,
         parsedTime.toIso8601String(),
         cleanType,
         cleanCamera,
-        cleanTrackId ?? cleanDirection ?? objectCount ?? '',
+        cleanTrackId ?? '',
+        cleanDirection ?? '',
+        objectCount ?? '',
+        cleanCameraEventId ?? '',
+        imageHash,
       ].join('|');
       final typeLower = cleanType.toLowerCase();
       final category = typeLower.contains('line')
@@ -3239,34 +3239,42 @@ class TicketStore {
         'category': category,
         if (cleanDirection != null) 'direction': cleanDirection,
         if (cleanTrackId != null) 'trackId': cleanTrackId,
-        if (objectCount is int && objectCount >= 0 && objectCount <= 10000000)
-          'objectCount': objectCount,
+        if (objectCount != null) 'objectCount': objectCount,
+        if (imageHash.isNotEmpty) 'imageHash': imageHash,
+        if (bbox != null) 'bbox': bbox,
+        if (cleanCamera.isNotEmpty) 'cameraChannel': cleanCamera,
+        if (cleanCameraEventId != null) 'cameraEventId': cleanCameraEventId,
+        'id': eventId,
       };
-      if (next.any(
-        (row) =>
-            row['id'] == eventId ||
-            _cameraEventKey(row) == _cameraEventKey(candidate),
-      )) {
+      if (next.any((row) => isDuplicateCameraEvent(row, candidate))) {
         continue;
       }
       final imagePath = _saveCameraImage(eventId, raw, input);
-      Json? bbox;
-      for (final key in [
-        'bbox',
-        'bounding_box',
-        'boundingBox',
-        'rect',
-        'object_rect',
-        'target_rect',
-      ]) {
-        if (raw[key] is Json) bbox = raw[key] as Json;
-        if (raw[key] is List && (raw[key] as List).length >= 4) {
-          final v = raw[key] as List;
-          bbox = {'x': v[0], 'y': v[1], 'w': v[2], 'h': v[3]};
+      // A no-photo line event right after another crossing of the same
+      // camera is folded into that visitor instead of inventing a new one.
+      Json? nearby;
+      if (imagePath == null && category == 'Garis') {
+        for (final row in next.reversed) {
+          final at = cameraOccurredAt(row);
+          if (at == null) continue;
+          if (parsedTime.difference(at).abs() > cameraActivityMergeWindow) {
+            continue;
+          }
+          if (isCameraLineCrossing(row) &&
+              cameraIdentity(row).toLowerCase() == source.toLowerCase()) {
+            nearby = row;
+            break;
+          }
         }
       }
-      final reidStatus = imagePath == null ? 'no_image' : 'queued';
-      final visitorKey = 'visitor-${eventId.hashCode.abs()}';
+      final reidStatus = imagePath != null
+          ? 'queued'
+          : nearby != null
+          ? 'merged_no_image'
+          : 'no_image';
+      final visitorKey =
+          nearby?['visitorKey']?.toString() ??
+          'visitor-${eventId.hashCode.abs()}';
       next.add({
         'id': eventId,
         if (cleanTrackId != null) 'trackId': cleanTrackId,
@@ -3279,22 +3287,37 @@ class TicketStore {
         'receivedAt': receivedAt,
         if (cleanIp != null) 'deviceIp': cleanIp,
         if (cleanMac != null) 'deviceMac': cleanMac,
-        if (objectCount is int && objectCount >= 0 && objectCount <= 10000000)
-          'objectCount': objectCount,
+        if (objectCount != null) 'objectCount': objectCount,
         if (cleanDirection != null) 'direction': cleanDirection,
+        if (imageHash.isNotEmpty) 'imageHash': imageHash,
+        if (cleanCamera.isNotEmpty) 'cameraChannel': cleanCamera,
+        if (cleanCameraEventId != null) 'cameraEventId': cleanCameraEventId,
+        if (nearby?['visitorKey'] != null)
+          'matchedVisitorKey': nearby!['visitorKey'],
         'visitorKey': visitorKey,
         'reidStatus': reidStatus,
         'imageQuality': {'status': imagePath == null ? 'no_image' : 'queued'},
         if (bbox != null) 'bbox': bbox,
-        if (objectCount is int && objectCount > 1) 'isGroup': true,
+        if (objectCount != null && objectCount > 1) 'isGroup': true,
       });
       inserted++;
     }
     if (inserted > 0) {
-      final bounded = next.length <= 5000
-          ? next
-          : next.sublist(next.length - 5000);
-      _commit(_tickets, cameraAlerts: bounded);
+      var bounded = next;
+      Json? nextSettings;
+      if (next.length > cameraAlertRetentionLimit) {
+        final dropped = next.length - cameraAlertRetentionLimit;
+        bounded = next.sublist(dropped);
+        final trimmedTotal =
+            ((_settings['cameraAlertsTrimmedTotal'] as num?)?.toInt() ?? 0) +
+            dropped;
+        nextSettings = {
+          ..._settings,
+          'cameraAlertsTrimmedTotal': trimmedTotal,
+          'cameraAlertsTrimmedBefore': bounded.first['occurredAt'],
+        };
+      }
+      _commit(_tickets, cameraAlerts: bounded, settings: nextSettings);
       scheduleMicrotask(_processReidQueue);
     }
     return {'accepted': inserted};
@@ -3349,18 +3372,9 @@ class TicketStore {
         if (fingerprint != null && parsedTime != null) {
           final byVisitor = <String, List<(double, Json)>>{};
           for (final previous in _cameraAlerts) {
-            if (previous['id'] == row['id'] ||
-                previous['appearanceFingerprint'] is! List) {
-              continue;
-            }
-            final previousAt = DateTime.tryParse(
-              previous['occurredAt']?.toString() ?? '',
-            );
-            if (previousAt == null ||
-                parsedTime.difference(previousAt).abs() >
-                    const Duration(hours: 12)) {
-              continue;
-            }
+            // Only earlier people line-crossings; never area detections
+            // and never events from the future relative to this row.
+            if (!isReidCandidate(previous, row)) continue;
             final similarity = _fingerprintSimilarity(
               fingerprint,
               previous['appearanceFingerprint'],
@@ -3402,6 +3416,11 @@ class TicketStore {
             bestMatch?['visitorKey'] != null) {
           row['visitorKey'] = bestMatch!['visitorKey'];
           row['matchedVisitorKey'] = bestMatch['visitorKey'];
+        } else if (row['reidStatus'] == 'uncertain' &&
+            bestMatch?['visitorKey'] != null) {
+          // Candidate only: summary treats it as the same visitor for the
+          // estimate, admin correction can still split it.
+          row['matchedVisitorKey'] = bestMatch!['visitorKey'];
         }
         row['imageQuality'] = imageQuality;
         row['matchPhotoCount'] = matchPhotoCount;
@@ -3444,15 +3463,61 @@ class TicketStore {
       );
     final row = {...rows[index]};
     var offset = (_settings['reidThresholdOffset'] as num?)?.toDouble() ?? 0;
+    var matched = false;
     if (decision == 'same') {
       row['reidStatus'] = 'likely_same';
       row['reidCorrected'] = 'same';
-      if (row['matchedVisitorKey'] != null)
+      if (row['matchedVisitorKey'] == null) {
+        // Find the most similar, else nearest earlier, people crossing so
+        // the correction really reduces the unique-visitor estimate.
+        Json? best;
+        var bestScore = -1.0;
+        for (final previous in rows) {
+          if (previous['id'] == eventId || !isCameraLineCrossing(previous)) {
+            continue;
+          }
+          final type = previous['eventType']?.toString().toUpperCase() ?? '';
+          if (type.contains('VEHICLE') || type.contains('CAR')) continue;
+          final previousAt = cameraOccurredAt(previous);
+          final rowAt = cameraOccurredAt(row);
+          if (previousAt == null ||
+              rowAt == null ||
+              previousAt.isAfter(rowAt)) {
+            continue;
+          }
+          var score = 0.0;
+          if (row['appearanceFingerprint'] is List &&
+              previous['appearanceFingerprint'] is List) {
+            score = _fingerprintSimilarity(
+              row['appearanceFingerprint'],
+              previous['appearanceFingerprint'],
+            );
+          } else {
+            score =
+                1 -
+                rowAt.difference(previousAt).inSeconds /
+                    cameraReidWindow.inSeconds;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            best = previous;
+          }
+        }
+        final bestKey =
+            best?['visitorKey']?.toString() ?? best?['id']?.toString();
+        if (bestKey != null && bestKey.isNotEmpty) {
+          row['matchedVisitorKey'] = bestKey;
+        }
+      }
+      if (row['matchedVisitorKey'] != null) {
         row['visitorKey'] = row['matchedVisitorKey'];
+        matched = true;
+      }
       offset = (offset - 0.01).clamp(-0.08, 0.08).toDouble();
     } else {
       row['reidStatus'] = 'new';
       row['reidCorrected'] = 'different';
+      row.remove('matchedVisitorKey');
       row['visitorKey'] = 'visitor-${eventId.hashCode.abs()}-corrected';
       offset = (offset + 0.01).clamp(-0.08, 0.08).toDouble();
     }
@@ -3465,6 +3530,7 @@ class TicketStore {
     return {
       'ok': true,
       'decision': decision,
+      'matched': matched,
       'thresholdOffset': offset,
       'actor': actor,
     };
@@ -3541,7 +3607,7 @@ class TicketStore {
         .whereType<Json>()
         .toList();
     Json? configFor(Json row) {
-      final identity = _cameraIdentity(row).toLowerCase();
+      final identity = cameraIdentity(row).toLowerCase();
       for (final config in cameraConfigs) {
         final configured = config['source']?.toString().toLowerCase();
         if (configured == identity ||
@@ -3557,11 +3623,9 @@ class TicketStore {
     bool selected(Json row) =>
         sourceFilter == null ||
         sourceFilter.isEmpty ||
-        _cameraIdentity(row) == sourceFilter ||
+        cameraIdentity(row) == sourceFilter ||
         configFor(row)?['source'] == sourceFilter;
-    bool isLineCrossing(Json row) =>
-        (row['eventType']?.toString().toLowerCase() ?? '').contains('line') ||
-        row['category'] == 'Garis';
+    bool isLineCrossing(Json row) => isCameraLineCrossing(row);
 
     String? metricFor(Json row) {
       if (isLineCrossing(row)) {
@@ -3590,20 +3654,9 @@ class TicketStore {
       return metric;
     }
 
-    String? directionFor(Json row) {
-      final raw = row['direction']?.toString().trim().toLowerCase();
-      if (raw == 'out' || raw == 'keluar' || raw == 'exit') return 'out';
-      if (raw == 'in' || raw == 'masuk' || raw == 'entry') return 'in';
-      if ((raw == null || raw.isEmpty) && isLineCrossing(row)) return 'in';
-      return null;
-    }
-
-    int countFor(Json row) {
-      final count = row['objectCount'];
-      if (count is int && count >= 0) return count;
-      // A unique crossing event without obj_num represents one crossing.
-      return 1;
-    }
+    // No direction from the camera means unknown, never a guessed entry.
+    String? directionFor(Json row) => cameraDirectionOf(row);
+    int countFor(Json row) => cameraObjectCount(row);
 
     final alerts =
         _cameraAlerts.where(selected).where((row) {
@@ -3670,37 +3723,41 @@ class TicketStore {
             : stale
             ? 'stale'
             : 'active',
-        'todayCount': matchingToday
-            .where((row) => isLineCrossing(row) && directionFor(row) == 'in')
-            .fold<int>(0, (sum, row) => sum + countFor(row)),
+        'todayCount': countLineCrossings(
+          matchingToday.where(isLineCrossing).toList(),
+        ).counted,
+        'todayLineCrossings': countLineCrossings(
+          matchingToday.where(isLineCrossing).toList(),
+        ).counted,
+        'todayConfirmedIn': countLineCrossings(
+          matchingToday.where(isLineCrossing).toList(),
+        ).confirmedIn,
+        'todayUnknownDirection': countLineCrossings(
+          matchingToday.where(isLineCrossing).toList(),
+        ).unknownDirection,
       });
     }
 
     final selectedEvents = alerts
         .where((row) => metricFor(row) != null)
         .toList();
-    final peopleDetected = selectedEvents
-        .where((row) => metricFor(row) == 'people')
-        .fold<int>(0, (sum, row) => sum + countFor(row));
-    final vehiclesDetected = selectedEvents
-        .where((row) => metricFor(row) == 'vehicles')
-        .fold<int>(0, (sum, row) => sum + countFor(row));
-    final peopleDetections = selectedEvents
-        .where(
-          (row) =>
-              metricFor(row) == 'people' &&
-              isLineCrossing(row) &&
-              directionFor(row) == 'in',
-        )
-        .fold<int>(0, (sum, row) => sum + countFor(row));
-    final vehicleDetections = selectedEvents
-        .where(
-          (row) =>
-              metricFor(row) == 'vehicles' &&
-              isLineCrossing(row) &&
-              directionFor(row) == 'in',
-        )
-        .fold<int>(0, (sum, row) => sum + countFor(row));
+    // One crossing that produced both an area and a line event is one
+    // detected activity; raw rows stay untouched in the activity list.
+    final activities = groupCameraActivities(selectedEvents, metricFor);
+    int activityTotal(String metric) => activities
+        .where((activity) => activity.metric == metric)
+        .fold<int>(0, (sum, activity) => sum + activity.count);
+    final peopleDetected = activityTotal('people');
+    final vehiclesDetected = activityTotal('vehicles');
+    List<Json> lineRows(String metric) => selectedEvents
+        .where((row) => metricFor(row) == metric && isLineCrossing(row))
+        .toList();
+    final peopleLine = countLineCrossings(lineRows('people'));
+    final vehicleLine = countLineCrossings(lineRows('vehicles'));
+    // people/vehicles keep their old keys but now mean counted crossings
+    // (confirmed in + unknown direction), same rule as the field test.
+    final peopleDetections = peopleLine.counted;
+    final vehicleDetections = vehicleLine.counted;
     final peopleInArea = selectedEvents
         .where(
           (row) =>
@@ -3717,46 +3774,15 @@ class TicketStore {
               row['category'] == 'Kendaraan',
         )
         .fold<int>(0, (sum, row) => sum + countFor(row));
-    final peopleOut = selectedEvents
-        .where(
-          (row) =>
-              metricFor(row) == 'people' &&
-              isLineCrossing(row) &&
-              directionFor(row) == 'out',
-        )
-        .fold<int>(0, (sum, row) => sum + countFor(row));
-    final vehiclesOut = selectedEvents
-        .where(
-          (row) =>
-              metricFor(row) == 'vehicles' &&
-              isLineCrossing(row) &&
-              directionFor(row) == 'out',
-        )
-        .fold<int>(0, (sum, row) => sum + countFor(row));
-    final unknownDirection = selectedEvents
-        .where((row) => isLineCrossing(row) && directionFor(row) == null)
-        .length;
-    final peopleEntryEvents = selectedEvents
-        .where(
-          (row) =>
-              metricFor(row) == 'people' &&
-              isLineCrossing(row) &&
-              directionFor(row) == 'in',
-        )
-        .toList();
-    final uniquePeopleEstimate =
-        peopleEntryEvents
-            .map(
-              (row) =>
-                  row['visitorKey']?.toString() ?? row['id']?.toString() ?? '',
-            )
-            .where((key) => key.isNotEmpty)
-            .toSet()
-            .length +
-        peopleEntryEvents.fold<int>(
-          0,
-          (sum, row) => sum + max(0, countFor(row) - 1),
-        );
+    final peopleOut = peopleLine.out;
+    final vehiclesOut = vehicleLine.out;
+    final unknownDirection =
+        peopleLine.unknownDirection + vehicleLine.unknownDirection;
+    // Unique estimate from crossings that are not confirmed exits.
+    final peopleEntryEvents = lineRows(
+      'people',
+    ).where((row) => directionFor(row) != 'out').toList();
+    final uniqueEstimate = uniquePeopleEstimate(peopleEntryEvents);
     final repeatPeople = peopleEntryEvents
         .where((row) => row['reidStatus'] == 'likely_same')
         .length;
@@ -3771,16 +3797,26 @@ class TicketStore {
               row['reidStatus'] != 'queued',
         )
         .length;
-    final peopleInsideEstimate = max(0, peopleDetections - peopleOut);
-    final insideWarning = peopleOut > peopleDetections
-        ? 'Keluar lebih banyak dari masuk; periksa arah garis atau event yang terlewat.'
+    // Inside is only meaningful with explicit directions both ways.
+    final insideAvailable =
+        peopleLine.unknownDirection == 0 && peopleLine.confirmedIn > 0;
+    final int? peopleInsideEstimate = insideAvailable
+        ? max(0, peopleLine.confirmedIn - peopleOut)
+        : null;
+    final insideWarning = peopleOut > peopleLine.confirmedIn
+        ? 'Keluar terkonfirmasi lebih banyak dari masuk terkonfirmasi; periksa arah garis atau event yang terlewat.'
+        : peopleLine.unknownDirection > 0
+        ? 'Arah sebagian lintasan tidak dikirim kamera, jadi jumlah masih di dalam belum bisa dihitung.'
         : null;
     final groupEvents = peopleEntryEvents
-        .where((row) => row['isGroup'] == true)
+        .where((row) => (cameraObjectCountKnown(row) ?? 1) > 1)
         .length;
     final groupPeople = peopleEntryEvents
-        .where((row) => row['isGroup'] == true)
+        .where((row) => (cameraObjectCountKnown(row) ?? 1) > 1)
         .fold<int>(0, (sum, row) => sum + countFor(row));
+    final unknownObjectCountEvents = selectedEvents
+        .where(cameraObjectCountIsEstimate)
+        .length;
     final qualityWarnings = <String>{
       for (final row in alerts)
         if (row['imageQuality'] is Json &&
@@ -3834,20 +3870,20 @@ class TicketStore {
             local.day == localDay.day;
       }
 
-      final dayAlerts = selectedEvents
-          .where((row) => inBucket(row['occurredAt']))
+      final dayActivities = activities
+          .where((activity) => inBucket(activity.representative['occurredAt']))
           .toList();
       final dayPaid = paid
           .where((row) => inBucket(row['paidAt'] ?? row['createdAt']))
           .toList();
       trend.add({
         'label': label,
-        'people': dayAlerts
-            .where((row) => metricFor(row) == 'people')
-            .fold<int>(0, (sum, row) => sum + countFor(row)),
-        'vehicles': dayAlerts
-            .where((row) => metricFor(row) == 'vehicles')
-            .fold<int>(0, (sum, row) => sum + countFor(row)),
+        'people': dayActivities
+            .where((activity) => activity.metric == 'people')
+            .fold<int>(0, (sum, activity) => sum + activity.count),
+        'vehicles': dayActivities
+            .where((activity) => activity.metric == 'vehicles')
+            .fold<int>(0, (sum, activity) => sum + activity.count),
         'tickets': dayPaid
             .where((row) => row['category'] == null)
             .fold<int>(0, (sum, row) => sum + (row['quantity'] as int? ?? 0)),
@@ -3875,15 +3911,127 @@ class TicketStore {
                 ? row
                 : best,
           );
+    // Lecturer scenarios use the latest field-test window only, never the
+    // whole summary period.
+    final testRuns = cameraTestRuns();
+    final latestRun = testRuns.isEmpty ? null : testRuns.last;
+    final runStart = latestRun == null
+        ? null
+        : DateTime.tryParse(latestRun['startedAt']?.toString() ?? '')?.toUtc();
+    final runEnd = latestRun?['finishedAt'] == null
+        ? DateTime.now().toUtc()
+        : DateTime.tryParse(latestRun!['finishedAt'].toString())?.toUtc();
+    bool inRunWindow(Json row) {
+      if (runStart == null || runEnd == null) return false;
+      final at = cameraOccurredAt(row);
+      if (at == null || at.isBefore(runStart) || at.isAfter(runEnd)) {
+        return false;
+      }
+      final source = latestRun?['source']?.toString().toLowerCase();
+      return source == null ||
+          cameraIdentity(row).toLowerCase() == source ||
+          row['deviceName']?.toString().toLowerCase() == source ||
+          row['deviceIp']?.toString().toLowerCase() == source ||
+          row['deviceMac']?.toString().toLowerCase() == source;
+    }
+
+    final runRows = _cameraAlerts.where(inRunWindow).toList();
+    final runPeopleLine = runRows
+        .where((row) => metricFor(row) == 'people' && isLineCrossing(row))
+        .toList();
+    final runCounts = countLineCrossings(runPeopleLine);
+    final runKnownCounts = runPeopleLine
+        .map(cameraObjectCountKnown)
+        .whereType<int>()
+        .toList();
+    final runMaxTogether = runKnownCounts.isEmpty
+        ? null
+        : runKnownCounts.reduce(max);
+    final runAreaOnly = groupCameraActivities(runRows, metricFor)
+        .where(
+          (activity) =>
+              activity.metric == 'people' &&
+              !activity.rows.any(isCameraLineCrossing),
+        )
+        .length;
+    final runUnique = uniquePeopleEstimate(
+      runPeopleLine.where((row) => directionFor(row) != 'out').toList(),
+    );
+    Map<String, dynamic> scenario(
+      String name,
+      int? target,
+      int? actual,
+      String note,
+    ) => {
+      'name': name,
+      'target': target,
+      'actual': latestRun == null ? null : actual,
+      'basis': latestRun == null
+          ? 'Belum ada uji lapangan; mulai uji dulu.'
+          : 'Jendela uji terakhir ${latestRun['startedAt']} sampai '
+                '${latestRun['finishedAt'] ?? 'sekarang'}.',
+      'note': note,
+    };
+    final testScenarios = [
+      scenario(
+        '10 orang satu per satu',
+        10,
+        runCounts.counted,
+        runCounts.unknownDirection > 0
+            ? 'Termasuk ${runCounts.unknownDirection} lintasan tanpa arah dari kamera.'
+            : 'Semua lintasan berarah eksplisit.',
+      ),
+      scenario(
+        '2 orang bersamaan',
+        2,
+        runMaxTogether,
+        runMaxTogether == null
+            ? 'Kamera tidak mengirim obj_num, jadi jumlah bersamaan belum bisa dibuktikan.'
+            : 'Dari obj_num terbesar dalam jendela uji.',
+      ),
+      scenario(
+        'Orang diam belum melewati garis',
+        0,
+        runAreaOnly,
+        'Aktivitas area tanpa lintasan garis dalam jendela uji.',
+      ),
+      scenario(
+        'Orang sama keluar-masuk',
+        1,
+        runUnique,
+        'Pengunjung unik perkiraan dalam jendela uji.',
+      ),
+      scenario(
+        'Batas maksimal bersamaan',
+        null,
+        runMaxTogether,
+        runMaxTogether == null
+            ? 'Perlu obj_num dari kamera atau hitungan manual pendamping.'
+            : 'Obj_num terbesar dalam jendela uji.',
+      ),
+    ];
+    final trimmedTotal =
+        (_settings['cameraAlertsTrimmedTotal'] as num?)?.toInt() ?? 0;
+    final trimmedBefore = _settings['cameraAlertsTrimmedBefore']?.toString();
+    final periodMayBeTruncated =
+        trimmedBefore != null &&
+        DateTime.tryParse(trimmedBefore) != null &&
+        from.isBefore(DateTime.parse(trimmedBefore));
+    final dataWarnings = <String>[
+      if (unknownDirection > 0)
+        'Kamera tidak mengirim arah pada $unknownDirection objek lintasan; angka lintasan bukan bukti semua masuk.',
+      if (unknownObjectCountEvents > 0)
+        'Kamera tidak mengirim obj_num pada $unknownObjectCountEvents event; jumlah objek adalah perkiraan minimal satu per event.',
+      if (periodMayBeTruncated)
+        'Riwayat lama sudah terpotong oleh batas simpan; ringkasan periode ini bisa tidak lengkap.',
+      if (alerts.length > cameraAlertsReturnedLimit)
+        'Daftar aktivitas menampilkan $cameraAlertsReturnedLimit terbaru dari ${alerts.length} event periode ini.',
+    ];
     final sourceGroups = <(String, String, String), List<Json>>{};
     for (final row in selectedEvents) {
-      if (!isLineCrossing(row) || directionFor(row) == null) continue;
+      if (!isLineCrossing(row)) continue;
       final metric = metricFor(row)!;
-      final key = (
-        _cameraIdentity(row),
-        metric,
-        directionFor(row) ?? 'unknown',
-      );
+      final key = (cameraIdentity(row), metric, directionFor(row) ?? 'unknown');
       (sourceGroups[key] ??= []).add(row);
     }
     return {
@@ -3918,21 +4066,21 @@ class TicketStore {
       ],
       'cameras': cameraCards,
       'alerts': [
-        for (final row in alerts.take(100))
+        for (final row in alerts.take(cameraAlertsReturnedLimit))
           {
             for (final entry in row.entries)
               if (entry.key != 'imagePath' &&
                   entry.key != 'appearanceFingerprint')
                 entry.key: entry.value,
             'hasImage': row['imagePath'] is String,
-            'cameraName': configFor(row)?['name'] ?? _cameraIdentity(row),
+            'cameraName': configFor(row)?['name'] ?? cameraIdentity(row),
             'role': configFor(row)?['role'],
           },
       ],
       'totals': {
         'people': peopleDetections,
         'peopleDetected': peopleDetected,
-        'uniquePeopleEstimate': uniquePeopleEstimate,
+        'uniquePeopleEstimate': uniqueEstimate,
         'repeatPeople': repeatPeople,
         'uncertainPeople': uncertainPeople,
         'reidCheckedPeople': reidCheckedPeople,
@@ -3951,6 +4099,15 @@ class TicketStore {
         'peopleOut': peopleOut,
         'vehiclesOut': vehiclesOut,
         'unknownDirection': unknownDirection,
+        'peopleLineCrossings': peopleDetections,
+        'peopleConfirmedIn': peopleLine.confirmedIn,
+        'peopleUnknownDirection': peopleLine.unknownDirection,
+        'vehiclesLineCrossings': vehicleDetections,
+        'vehiclesConfirmedIn': vehicleLine.confirmedIn,
+        'vehiclesUnknownDirection': vehicleLine.unknownDirection,
+        'peopleInsideAvailable': insideAvailable,
+        'unknownObjectCountEvents': unknownObjectCountEvents,
+        'countIsEstimate': unknownObjectCountEvents > 0 || unknownDirection > 0,
         'tickets': peopleSold,
         'parkingTickets': parkingSold,
         'admissionIncome': admissionIncome,
@@ -3960,29 +4117,18 @@ class TicketStore {
       'testRuns': (_settings['cameraTestRuns'] as List? ?? const [])
           .whereType<Json>()
           .toList(),
-      'testScenarios': [
-        {
-          'name': '10 orang satu per satu',
-          'target': 10,
-          'actual': peopleDetections,
-        },
-        {'name': '2 orang bersamaan', 'target': 2, 'actual': groupPeople},
-        {
-          'name': 'Orang diam belum melewati garis',
-          'target': 0,
-          'actual': peopleInArea,
-        },
-        {
-          'name': 'Orang sama keluar-masuk',
-          'target': 1,
-          'actual': uniquePeopleEstimate,
-        },
-        {
-          'name': 'Batas maksimal bersamaan',
-          'target': null,
-          'actual': groupPeople,
-        },
-      ],
+      'testScenarios': testScenarios,
+      'dataQuality': {
+        'retainedAlerts': _cameraAlerts.length,
+        'retentionLimit': cameraAlertRetentionLimit,
+        'trimmedTotal': trimmedTotal,
+        'trimmedBefore': trimmedBefore,
+        'periodMayBeTruncated': periodMayBeTruncated,
+        'alertsInPeriod': alerts.length,
+        'alertsReturned': min(alerts.length, cameraAlertsReturnedLimit),
+        'alertsTruncated': alerts.length > cameraAlertsReturnedLimit,
+        'warnings': dataWarnings,
+      },
       'comparison': {
         'peopleDifference': peopleDetections - peopleSold,
         'peopleRatio': peopleSold == 0 ? null : peopleDetections / peopleSold,

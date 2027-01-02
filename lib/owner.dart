@@ -1752,6 +1752,8 @@ class _CameraOverviewState extends State<CameraOverview> {
         'trend': result['trend'],
         'busiest': result['busiest'],
         'testRuns': result['testRuns'],
+        'testScenarios': result['testScenarios'],
+        'dataQuality': result['dataQuality'],
       });
       if (mounted) {
         if (signature != dataSignature || loading || error != null) {
@@ -1958,7 +1960,9 @@ class _CameraOverviewState extends State<CameraOverview> {
               ),
               (
                 'Masih di dalam (perkiraan)',
-                '${totals['peopleInsideEstimate'] ?? 0}',
+                totals['peopleInsideEstimate'] == null
+                    ? '—'
+                    : '${totals['peopleInsideEstimate']}',
                 Icons.meeting_room_outlined,
               ),
             ];
@@ -1980,12 +1984,28 @@ class _CameraOverviewState extends State<CameraOverview> {
           },
         ),
         Padding(
-          padding: EdgeInsets.only(top: 7, bottom: 4),
+          padding: const EdgeInsets.only(top: 7, bottom: 4),
           child: Text(
-            'Hitungan objek berasal dari event kamera. Pengunjung unik dan jumlah yang masih di dalam adalah perkiraan.',
+            'Orang/kendaraan terdeteksi adalah aktivitas gabungan area dan garis. '
+            'Lintasan orang ${totals['peopleLineCrossings'] ?? totals['people'] ?? 0} '
+            '(masuk terkonfirmasi ${totals['peopleConfirmedIn'] ?? 0}, arah belum diketahui ${totals['peopleUnknownDirection'] ?? 0}); '
+            'lintasan kendaraan ${totals['vehiclesLineCrossings'] ?? totals['vehicles'] ?? 0} '
+            '(masuk terkonfirmasi ${totals['vehiclesConfirmedIn'] ?? 0}, arah belum diketahui ${totals['vehiclesUnknownDirection'] ?? 0}). '
+            'Pengunjung unik adalah perkiraan; masih di dalam hanya dihitung bila arah masuk dan keluar dikirim kamera.',
             style: const TextStyle(color: muted, fontSize: 12),
           ),
         ),
+        for (final warning
+            in (((value['dataQuality'] as Json?)?['warnings'] as List?) ??
+                    const [])
+                .whereType<String>())
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              warning,
+              style: const TextStyle(color: amber, fontSize: 12),
+            ),
+          ),
         const SizedBox(height: 12),
         title(period == 'today' ? 'Deteksi per jam' : 'Tren periode'),
         _CameraBiChart(data: trend, hourly: period == 'today'),
@@ -1998,7 +2018,7 @@ class _CameraOverviewState extends State<CameraOverview> {
             ),
           ),
         const SizedBox(height: 12),
-        title('Mode uji dosen (indikator periode)'),
+        title('Mode uji dosen (jendela uji terakhir)'),
         Panel(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -2009,7 +2029,8 @@ class _CameraOverviewState extends State<CameraOverview> {
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 3),
                   child: Text(
-                    '${scenario['name']}: hasil ${scenario['actual'] ?? 0}${scenario['target'] != null ? ' dari target ${scenario['target']}' : ''}',
+                    '${scenario['name']}: hasil ${scenario['actual'] ?? '—'}${scenario['target'] != null ? ' dari target ${scenario['target']}' : ''}'
+                    '${scenario['note'] != null ? '\n${scenario['note']}' : ''}',
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
@@ -2243,7 +2264,7 @@ class _CameraFieldTestPanelState extends State<_CameraFieldTestPanel> {
       if (mounted) {
         final delta = result['difference'] as int? ?? 0;
         _showMessage(
-          'Uji selesai · hasil ${result['result']} · selisih ${delta > 0 ? '+' : ''}$delta',
+          'Uji selesai · lintasan ${result['result']} · masuk terkonfirmasi ${result['confirmedIn'] ?? 0} · arah belum diketahui ${result['unknownDirection'] ?? 0} · selisih ${delta > 0 ? '+' : ''}$delta',
         );
       }
     } on Failure catch (e) {
@@ -2328,7 +2349,7 @@ class _CameraFieldTestPanelState extends State<_CameraFieldTestPanel> {
             ),
           ] else ...[
             const Text(
-              'Mulai uji sebelum melintas. Hasil dihitung dari event masuk yang diterima selama uji.',
+              'Mulai uji sebelum melintas. Hasil adalah lintasan garis selama uji: masuk terkonfirmasi ditambah arah belum diketahui; keluar terkonfirmasi tidak dihitung.',
               style: TextStyle(color: muted, fontSize: 12),
             ),
             const SizedBox(height: 8),
