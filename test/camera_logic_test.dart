@@ -159,4 +159,116 @@ void main() {
     expect(cameraAlertRetentionLimit, greaterThan(5000));
     expect(cameraAlertsReturnedLimit, greaterThan(100));
   });
+
+  test('mondar-mandir: 15 event orang sama tampil 1 aktivitas, unik +1', () {
+    final rows = <Map<String, dynamic>>[
+      for (var i = 0; i < 15; i++)
+        row(
+          id: 'e$i',
+          type: i.isEven ? 'LINECROSS, PEOPLE' : 'MOTION, PEOPLE',
+          category: i.isEven ? 'Garis' : 'Orang',
+          at: DateTime.utc(
+            2027,
+            1,
+            2,
+            12,
+            59,
+          ).add(Duration(seconds: i * 12)).toIso8601String(),
+          visitorKey: 'v-sohibul',
+          matchedVisitorKey: i == 0 ? null : 'v-sohibul',
+          reidStatus: i == 0 ? 'new' : 'likely_same',
+        ),
+    ];
+    final groups = groupVisitorActivities(rows, metric);
+    expect(groups, hasLength(1));
+    expect(groups.single.detectionCount, 15);
+    expect(groups.single.lineCrossingCount, 8);
+    expect(groups.single.personStatus, 'same');
+    final lineRows = rows.where(isCameraLineCrossing).toList();
+    expect(uniquePeopleEstimate(lineRows), 1);
+  });
+
+  test('uncertain memakai visitorKey cocok, tidak menambah unik', () {
+    final rows = [
+      row(id: '1', visitorKey: 'v1', reidStatus: 'new'),
+      row(
+        id: '2',
+        at: '2027-01-02T10:20:00.000Z',
+        visitorKey: 'v1',
+        matchedVisitorKey: 'v1',
+        reidStatus: 'uncertain',
+      ),
+    ];
+    expect(effectiveVisitorKey(rows[1]), 'v1');
+    expect(uniquePeopleEstimate(rows), 1);
+    final groups = groupVisitorActivities(rows, metric);
+    expect(groups, hasLength(1));
+    expect(groups.single.personStatus, 'uncertain');
+  });
+
+  test('queued/no_image tidak menambah unik sementara', () {
+    final rows = [
+      row(id: '1', visitorKey: 'v1', reidStatus: 'new'),
+      // Far from any crossing: still waiting, must not invent a visitor.
+      row(
+        id: '2',
+        at: '2027-01-02T11:00:00.000Z',
+        visitorKey: 'v-queued',
+        reidStatus: 'queued',
+      ),
+      row(
+        id: '3',
+        at: '2027-01-02T12:00:00.000Z',
+        visitorKey: 'v-noimg',
+        reidStatus: 'no_image',
+      ),
+    ];
+    expect(uniquePeopleEstimate(rows), 1);
+    // A queued detection right after a crossing folds into that activity.
+    final folded = groupVisitorActivities([
+      row(id: 'a', visitorKey: 'v1', reidStatus: 'new'),
+      row(
+        id: 'b',
+        type: 'MOTION, PEOPLE',
+        category: 'Orang',
+        at: '2027-01-02T10:00:10.000Z',
+        visitorKey: 'v-queued',
+        reidStatus: 'queued',
+      ),
+    ], metric);
+    expect(folded, hasLength(1));
+    expect(folded.single.pendingCount, 1);
+  });
+
+  test('orang berbeda tetap terpisah, kunjungan lama jadi baris baru', () {
+    final groups = groupVisitorActivities([
+      row(id: '1', visitorKey: 'v1', reidStatus: 'new'),
+      row(
+        id: '2',
+        at: '2027-01-02T10:02:00.000Z',
+        visitorKey: 'v2',
+        reidStatus: 'new',
+      ),
+      row(
+        id: '3',
+        at: '2027-01-02T12:00:00.000Z',
+        visitorKey: 'v1',
+        matchedVisitorKey: 'v1',
+        reidStatus: 'likely_same',
+      ),
+    ], metric);
+    expect(groups, hasLength(3));
+    expect(
+      uniquePeopleEstimate([
+        row(id: '1', visitorKey: 'v1', reidStatus: 'new'),
+        row(
+          id: '2',
+          at: '2027-01-02T10:02:00.000Z',
+          visitorKey: 'v2',
+          reidStatus: 'new',
+        ),
+      ]),
+      2,
+    );
+  });
 }

@@ -1699,6 +1699,126 @@ String _cameraDirectionLabel(Object? value) {
   return 'Arah belum diketahui';
 }
 
+/// One row per person/visit: detections of the same visitor merged by the
+/// appearance discriminator. Raw events stay one tap away for audit.
+class _VisitorActivityTile extends StatelessWidget {
+  const _VisitorActivityTile({
+    required this.group,
+    required this.api,
+    required this.onCorrected,
+  });
+  final Json group;
+  final Api api;
+  final Future<void> Function() onCorrected;
+
+  @override
+  Widget build(BuildContext context) {
+    final rep = (group['representative'] as Json?) ?? const <String, dynamic>{};
+    final isVehicle = group['metric'] == 'vehicles';
+    final statusLabel = switch (group['personStatus']) {
+      'same' => 'Orang yang sama',
+      'uncertain' => 'Ragu-ragu, dihitung orang yang sama',
+      'pending' => 'Menunggu mesin pembeda',
+      _ => isVehicle ? 'Kendaraan' : 'Orang baru',
+    };
+    final first = _cameraAlertTime(group['firstOccurredAt']);
+    final last = _cameraAlertTime(group['lastOccurredAt']);
+    final events = (group['events'] as List? ?? const []).cast<Json>();
+    return ExpansionTile(
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: const EdgeInsets.only(left: 30, bottom: 8),
+      leading: Icon(
+        isVehicle
+            ? Icons.directions_car_outlined
+            : Icons.person_outline_rounded,
+        color: emerald,
+        size: 20,
+      ),
+      title: Text(
+        '${isVehicle ? 'Kendaraan' : 'Orang'} · '
+        '${rep['cameraName'] ?? rep['source'] ?? 'Kamera'}',
+        style: const TextStyle(fontWeight: FontWeight.w700),
+      ),
+      subtitle: Text(
+        '${first == last ? last : '$first – $last'} · '
+        '${group['detectionCount'] ?? 1} deteksi · '
+        '${group['lineCrossingCount'] ?? 0} lintasan garis'
+        '${rep['direction'] == null ? ' · Arah belum diketahui' : ' · ${_cameraDirectionLabel(rep['direction'])}'}'
+        ' · $statusLabel'
+        '${(group['pendingCount'] as int? ?? 0) > 0 ? ' · ${group['pendingCount']} menunggu pembeda' : ''}'
+        '${rep['reidSimilarity'] is num ? ' · Mirip ${((rep['reidSimilarity'] as num) * 100).round()}%' : ''}',
+        style: const TextStyle(color: muted, fontSize: 12),
+      ),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!isVehicle)
+            PopupMenuButton<String>(
+              tooltip: 'Koreksi kemiripan',
+              onSelected: (decision) async {
+                await api.correctCameraReid('${rep['id']}', decision);
+                await onCorrected();
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'same', child: Text('Orang yang sama')),
+                PopupMenuItem(value: 'different', child: Text('Orang berbeda')),
+              ],
+            ),
+          if (rep['hasImage'] == true)
+            IconButton(
+              tooltip: 'Lihat foto bukti',
+              icon: const Icon(Icons.image_outlined),
+              onPressed: () => showDialog<void>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Foto bukti deteksi'),
+                  content: FutureBuilder<String?>(
+                    future: api.cameraImage('${rep['id']}'),
+                    builder: (context, snapshot) {
+                      if (!snapshot.hasData) {
+                        return const SizedBox(
+                          height: 120,
+                          child: Center(child: CircularProgressIndicator()),
+                        );
+                      }
+                      return Image.memory(base64Decode(snapshot.data!));
+                    },
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('Tutup'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+      children: [
+        for (final event in events)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              '${_cameraAlertTime(event['occurredAt'])} · '
+              '${event['eventType'] ?? event['category'] ?? 'Deteksi'}'
+              '${event['reidStatus'] == 'likely_same'
+                  ? ' · orang yang sama'
+                  : event['reidStatus'] == 'uncertain'
+                  ? ' · ragu-ragu'
+                  : event['reidStatus'] == 'queued'
+                  ? ' · menunggu pembeda'
+                  : event['reidStatus'] == 'no_image'
+                  ? ' · tanpa foto'
+                  : ''}',
+              style: const TextStyle(color: muted, fontSize: 12),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 class CameraOverview extends StatefulWidget {
   const CameraOverview(this.api, {super.key, this.initialPeriod = 'today'});
   final Api api;
@@ -1747,6 +1867,7 @@ class _CameraOverviewState extends State<CameraOverview> {
         'sources': result['sources'],
         'cameras': result['cameras'],
         'alerts': result['alerts'],
+        'visitorActivities': result['visitorActivities'],
         'totals': result['totals'],
         'comparison': result['comparison'],
         'trend': result['trend'],
@@ -1875,7 +1996,8 @@ class _CameraOverviewState extends State<CameraOverview> {
   Widget _buildData(Json value) {
     final totals = (value['totals'] as Json?) ?? const <String, dynamic>{};
     final cameras = (value['cameras'] as List? ?? const []).cast<Json>();
-    final alerts = (value['alerts'] as List? ?? const []).cast<Json>();
+    final visitorActivities = (value['visitorActivities'] as List? ?? const [])
+        .cast<Json>();
     final streams = (value['streams'] as List? ?? const []).cast<Json>();
     final trend = (value['trend'] as List? ?? const []).cast<Json>();
     final choices = cameras;
@@ -2042,8 +2164,18 @@ class _CameraOverviewState extends State<CameraOverview> {
           ),
         ),
         const SizedBox(height: 12),
-        title('Aktivitas terbaru'),
-        if (alerts.isEmpty)
+        title('Aktivitas terbaru (per orang)'),
+        const Padding(
+          padding: EdgeInsets.only(top: 4, bottom: 8),
+          child: Text(
+            'Deteksi orang yang sama sudah digabung mesin pembeda penampilan '
+            'jadi satu baris. Pengunjung unik adalah perkiraan dan bisa '
+            'berubah mundur bila penggabungan baru ditemukan. Ketuk baris '
+            'untuk melihat data mentahnya.',
+            style: TextStyle(color: muted, fontSize: 12),
+          ),
+        ),
+        if (visitorActivities.isEmpty)
           const Panel(
             child: Text(
               'Belum ada aktivitas pada periode ini.',
@@ -2054,108 +2186,12 @@ class _CameraOverviewState extends State<CameraOverview> {
           Panel(
             child: Column(
               children: [
-                for (var i = 0; i < alerts.length && i < 12; i++) ...[
-                  if (i > 0) const Divider(height: 16),
-                  Row(
-                    children: [
-                      Icon(
-                        alerts[i]['category'] == 'Orang'
-                            ? Icons.person_outline_rounded
-                            : alerts[i]['category'] == 'Kendaraan'
-                            ? Icons.directions_car_outlined
-                            : Icons.sensors_outlined,
-                        color: emerald,
-                        size: 20,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '${alerts[i]['category'] ?? 'Deteksi'} · ${alerts[i]['cameraName'] ?? alerts[i]['source'] ?? 'Kamera'}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            Text(
-                              '${alerts[i]['eventType'] ?? ''}${alerts[i]['direction'] == null ? (alerts[i]['category'] == 'Garis' ? ' · Arah belum diketahui' : '') : ' · ${_cameraDirectionLabel(alerts[i]['direction'])}'}${alerts[i]['objectCount'] is int ? ' · ${alerts[i]['objectCount']} objek' : ''}${alerts[i]['trackId'] != null ? ' · Track ${alerts[i]['trackId']}' : ''}${alerts[i]['reidStatus'] == 'likely_same'
-                                  ? ' · Kemungkinan orang yang sama'
-                                  : alerts[i]['reidStatus'] == 'uncertain'
-                                  ? ' · Kemiripan ragu-ragu'
-                                  : alerts[i]['reidStatus'] == 'new'
-                                  ? ' · Orang baru'
-                                  : ''}${alerts[i]['reidSimilarity'] is num ? ' · Mirip ${((alerts[i]['reidSimilarity'] as num) * 100).round()}%' : ''}',
-                              style: const TextStyle(
-                                color: muted,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      PopupMenuButton<String>(
-                        tooltip: 'Koreksi kemiripan',
-                        onSelected: (decision) async {
-                          await widget.api.correctCameraReid(
-                            '${alerts[i]['id']}',
-                            decision,
-                          );
-                          refresh();
-                        },
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(
-                            value: 'same',
-                            child: Text('Orang yang sama'),
-                          ),
-                          PopupMenuItem(
-                            value: 'different',
-                            child: Text('Orang berbeda'),
-                          ),
-                        ],
-                      ),
-                      if (alerts[i]['hasImage'] == true)
-                        IconButton(
-                          tooltip: 'Lihat foto bukti',
-                          icon: const Icon(Icons.image_outlined),
-                          onPressed: () => showDialog<void>(
-                            context: context,
-                            builder: (context) => AlertDialog(
-                              title: const Text('Foto bukti deteksi'),
-                              content: FutureBuilder<String?>(
-                                future: widget.api.cameraImage(
-                                  '${alerts[i]['id']}',
-                                ),
-                                builder: (context, snapshot) {
-                                  if (!snapshot.hasData) {
-                                    return const SizedBox(
-                                      height: 120,
-                                      child: Center(
-                                        child: CircularProgressIndicator(),
-                                      ),
-                                    );
-                                  }
-                                  return Image.memory(
-                                    base64Decode(snapshot.data!),
-                                  );
-                                },
-                              ),
-                              actions: [
-                                TextButton(
-                                  onPressed: () => Navigator.pop(context),
-                                  child: const Text('Tutup'),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      Text(
-                        _cameraAlertTime(alerts[i]['occurredAt']),
-                        style: const TextStyle(color: muted, fontSize: 11),
-                      ),
-                    ],
+                for (var i = 0; i < visitorActivities.length && i < 12; i++)
+                  _VisitorActivityTile(
+                    group: visitorActivities[i],
+                    api: widget.api,
+                    onCorrected: refresh,
                   ),
-                ],
               ],
             ),
           ),

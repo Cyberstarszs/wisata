@@ -12,6 +12,15 @@ const cameraActivityMergeWindow = Duration(seconds: 15);
 const cameraTrackMergeWindow = Duration(seconds: 60);
 const cameraReidWindow = Duration(hours: 12);
 
+/// Consecutive detections of the same visitor within this gap are one
+/// visit/activity row in the app; a later return is a new visit row.
+const cameraVisitMergeWindow = Duration(minutes: 30);
+
+/// A detection still waiting for the appearance discriminator folds into
+/// the most recent people activity of the same camera inside this gap
+/// instead of flooding the list as a new person.
+const cameraPendingMergeWindow = Duration(seconds: 30);
+
 String cameraIdentity(CameraJson row) {
   for (final key in ['deviceName', 'deviceIp', 'deviceMac']) {
     final value = row[key];
@@ -284,17 +293,18 @@ int uniquePeopleEstimate(List<CameraJson> lineRows) {
         matched != null &&
         matched.isNotEmpty) {
       visitorKeys.add(matched);
-    } else if ((status == 'no_image' || status == 'queued') &&
-        previous != null &&
-        _nearbySameCamera(previous, row)) {
-      // No photo to compare: fold into the nearby crossing instead of
-      // automatically inventing a new unique visitor.
-      final previousKey =
-          previous['matchedVisitorKey']?.toString() ??
-          previous['visitorKey']?.toString() ??
-          previous['id']?.toString() ??
-          '';
-      if (previousKey.isNotEmpty) visitorKeys.add(previousKey);
+    } else if (status == 'no_image' || status == 'queued') {
+      // Not yet through the appearance discriminator (or no photo to
+      // compare): never invent a new unique visitor. Fold into a nearby
+      // crossing when there is one, otherwise stay uncounted for now.
+      if (previous != null && _nearbySameCamera(previous, row)) {
+        final previousKey =
+            previous['matchedVisitorKey']?.toString() ??
+            previous['visitorKey']?.toString() ??
+            previous['id']?.toString() ??
+            '';
+        if (previousKey.isNotEmpty) visitorKeys.add(previousKey);
+      }
     } else if (own.isNotEmpty) {
       visitorKeys.add(own);
     }
@@ -363,4 +373,153 @@ countLineCrossings(List<CameraJson> lineRows) {
     unknownDirection: unknown,
     out: out,
   );
+}
+
+/// Visitor key that counts for the unique estimate and activity grouping.
+/// Uncertain matches count as the matched visitor (still flagged
+/// uncertain), never as an extra unique person.
+String? effectiveVisitorKey(CameraJson row) {
+  final status = row['reidStatus']?.toString();
+  final matched = row['matchedVisitorKey']?.toString();
+  if ((status == 'likely_same' ||
+          status == 'uncertain' ||
+          status == 'merged_no_image' ||
+          row['reidCorrected'] == 'same') &&
+      matched != null &&
+      matched.isNotEmpty) {
+    return matched;
+  }
+  final own = row['visitorKey']?.toString();
+  return own != null && own.isNotEmpty ? own : null;
+}
+
+bool _isPendingReid(CameraJson row) {
+  final status = row['reidStatus']?.toString();
+  return status == 'queued' || status == 'no_image';
+}
+
+/// One person (or vehicle track) visit: every detection the discriminator
+/// attributed to the same visitor inside [cameraVisitMergeWindow] gaps,
+/// shown as a single activity row. Raw rows stay available for audit.
+class VisitorActivity {
+  VisitorActivity(this.metric, this.visitorKey, this.rows);
+  final String metric;
+  final String? visitorKey;
+  final List<CameraJson> rows;
+
+  DateTime? get firstAt => rows
+      .map(cameraOccurredAt)
+      .whereType<DateTime>()
+      .fold<DateTime?>(
+        null,
+        (best, v) => best == null || v.isBefore(best) ? v : best,
+      );
+  DateTime? get lastAt => rows
+      .map(cameraOccurredAt)
+      .whereType<DateTime>()
+      .fold<DateTime?>(
+        null,
+        (best, v) => best == null || v.isAfter(best) ? v : best,
+      );
+  int get detectionCount => rows.length;
+  int get lineCrossingCount => rows.where(isCameraLineCrossing).length;
+  int get pendingCount => rows.where(_isPendingReid).length;
+  bool get hasUncertain => rows.any((row) => row['reidStatus'] == 'uncertain');
+  bool get isRepeat => rows.any(
+    (row) =>
+        row['reidStatus'] == 'likely_same' || row['reidCorrected'] == 'same',
+  );
+
+  /// Latest row with a photo proof, else the latest row.
+  CameraJson get representative {
+    final sorted = [...rows]
+      ..sort((a, b) {
+        final at = cameraOccurredAt(a);
+        final bt = cameraOccurredAt(b);
+        if (at == null || bt == null) return 0;
+        return at.compareTo(bt);
+      });
+    for (final row in sorted.reversed) {
+      if (row['imagePath'] is String || row['hasImage'] == true) return row;
+    }
+    return sorted.last;
+  }
+
+  /// 'same' | 'new' | 'uncertain' | 'pending'
+  String get personStatus {
+    if (hasUncertain && !isRepeat) return 'uncertain';
+    if (isRepeat) return 'same';
+    if (rows.every(_isPendingReid)) return 'pending';
+    return 'new';
+  }
+}
+
+/// Groups detections per visitor so the app shows one row per person
+/// instead of every area/line event of the same person. Different
+/// visitors stay separate; pending detections fold into the most recent
+/// same-camera people activity inside [cameraPendingMergeWindow].
+List<VisitorActivity> groupVisitorActivities(
+  List<CameraJson> rows,
+  String? Function(CameraJson row) metricOf,
+) {
+  final sorted = rows.where((row) => metricOf(row) != null).toList()
+    ..sort((a, b) {
+      final at = cameraOccurredAt(a);
+      final bt = cameraOccurredAt(b);
+      if (at == null || bt == null) return 0;
+      return at.compareTo(bt);
+    });
+  final groups = <VisitorActivity>[];
+  for (final row in sorted) {
+    final metric = metricOf(row)!;
+    final at = cameraOccurredAt(row);
+    VisitorActivity? match;
+    if (metric == 'people' && _isPendingReid(row)) {
+      // Not yet through the discriminator: attach to the freshest people
+      // activity of the same camera, marked pending, not a new person.
+      for (final group in groups.reversed) {
+        if (group.metric != 'people') continue;
+        final lastAt = group.lastAt;
+        if (at == null || lastAt == null) continue;
+        if (at.difference(lastAt).abs() > cameraPendingMergeWindow) continue;
+        if (_identityKey(group.representative) != _identityKey(row) &&
+            cameraIdentity(group.representative).toLowerCase() !=
+                cameraIdentity(row).toLowerCase()) {
+          continue;
+        }
+        match = group;
+        break;
+      }
+      match ??= VisitorActivity(metric, null, []);
+    } else {
+      final key = metric == 'people'
+          ? effectiveVisitorKey(row)
+          : (row['trackId']?.toString().isNotEmpty ?? false)
+          ? 'track-${_identityKey(row)}-${row['trackId']}'
+          : null;
+      if (key != null) {
+        for (final group in groups.reversed) {
+          if (group.metric != metric || group.visitorKey != key) continue;
+          final lastAt = group.lastAt;
+          if (at != null &&
+              lastAt != null &&
+              at.difference(lastAt).abs() > cameraVisitMergeWindow) {
+            continue;
+          }
+          match = group;
+          break;
+        }
+      }
+      match ??= VisitorActivity(metric, key, []);
+    }
+    if (!groups.contains(match)) groups.add(match);
+    match.rows.add(row);
+  }
+  groups.sort((a, b) {
+    final at = a.lastAt;
+    final bt = b.lastAt;
+    if (at == null || bt == null) return 0;
+    return bt.compareTo(at);
+  });
+  return groups;
 }

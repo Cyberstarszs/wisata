@@ -3418,9 +3418,11 @@ class TicketStore {
           row['matchedVisitorKey'] = bestMatch['visitorKey'];
         } else if (row['reidStatus'] == 'uncertain' &&
             bestMatch?['visitorKey'] != null) {
-          // Candidate only: summary treats it as the same visitor for the
-          // estimate, admin correction can still split it.
-          row['matchedVisitorKey'] = bestMatch!['visitorKey'];
+          // Uncertain still counts as the matched visitor (flagged
+          // uncertain), never as an extra unique person; admin correction
+          // 'different' can still split it back out.
+          row['visitorKey'] = bestMatch!['visitorKey'];
+          row['matchedVisitorKey'] = bestMatch['visitorKey'];
         }
         row['imageQuality'] = imageQuality;
         row['matchPhotoCount'] = matchPhotoCount;
@@ -4026,6 +4028,12 @@ class TicketStore {
         'Riwayat lama sudah terpotong oleh batas simpan; ringkasan periode ini bisa tidak lengkap.',
       if (alerts.length > cameraAlertsReturnedLimit)
         'Daftar aktivitas menampilkan $cameraAlertsReturnedLimit terbaru dari ${alerts.length} event periode ini.',
+      'Pengunjung unik adalah perkiraan hasil mesin pembeda penampilan; angkanya bisa berubah mundur bila penggabungan orang yang sama baru ditemukan, jadi bukan angka pasti.',
+      if (peopleEntryEvents.any(
+        (row) =>
+            row['reidStatus'] == 'queued' || row['reidStatus'] == 'no_image',
+      ))
+        'Sebagian deteksi masih menunggu mesin pembeda atau tanpa foto; deteksi itu belum dihitung sebagai pengunjung unik baru.',
     ];
     final sourceGroups = <(String, String, String), List<Json>>{};
     for (final row in selectedEvents) {
@@ -4065,6 +4073,48 @@ class TicketStore {
           },
       ],
       'cameras': cameraCards,
+      // One row per person/visit after the appearance discriminator;
+      // raw events stay in 'alerts' and in each group's eventIds.
+      'visitorActivities': [
+        for (final group in groupVisitorActivities(
+          selectedEvents,
+          metricFor,
+        ).take(50))
+          {
+            'visitorKey': group.visitorKey,
+            'metric': group.metric,
+            'personStatus': group.personStatus,
+            'detectionCount': group.detectionCount,
+            'lineCrossingCount': group.lineCrossingCount,
+            'pendingCount': group.pendingCount,
+            'firstOccurredAt': group.firstAt?.toIso8601String(),
+            'lastOccurredAt': group.lastAt?.toIso8601String(),
+            'eventIds': [for (final row in group.rows) row['id']],
+            'events': [
+              for (final row in group.rows)
+                {
+                  'id': row['id'],
+                  'category': row['category'],
+                  'eventType': row['eventType'],
+                  'occurredAt': row['occurredAt'],
+                  'direction': row['direction'],
+                  'reidStatus': row['reidStatus'],
+                  'hasImage': row['imagePath'] is String,
+                },
+            ],
+            'representative': {
+              for (final entry in group.representative.entries)
+                if (entry.key != 'imagePath' &&
+                    entry.key != 'appearanceFingerprint')
+                  entry.key: entry.value,
+              'hasImage': group.representative['imagePath'] is String,
+              'cameraName':
+                  configFor(group.representative)?['name'] ??
+                  cameraIdentity(group.representative),
+              'role': configFor(group.representative)?['role'],
+            },
+          },
+      ],
       'alerts': [
         for (final row in alerts.take(cameraAlertsReturnedLimit))
           {
