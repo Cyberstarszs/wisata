@@ -3251,7 +3251,14 @@ class TicketStore {
       }
       final imagePath = _saveCameraImage(eventId, raw, input);
       Json? bbox;
-      for (final key in ['bbox','bounding_box','boundingBox','rect','object_rect','target_rect']) {
+      for (final key in [
+        'bbox',
+        'bounding_box',
+        'boundingBox',
+        'rect',
+        'object_rect',
+        'target_rect',
+      ]) {
         if (raw[key] is Json) bbox = raw[key] as Json;
         if (raw[key] is List && (raw[key] as List).length >= 4) {
           final v = raw[key] as List;
@@ -3313,7 +3320,6 @@ class TicketStore {
     return local?.toUtc();
   }
 
-
   Future<void> _processReidQueue() async {
     if (_reidQueueRunning) return;
     _reidQueueRunning = true;
@@ -3337,7 +3343,9 @@ class TicketStore {
         Json? bestMatch;
         var bestSimilarity = 0.0;
         var matchPhotoCount = 0;
-        final parsedTime = DateTime.tryParse(row['occurredAt']?.toString() ?? '');
+        final parsedTime = DateTime.tryParse(
+          row['occurredAt']?.toString() ?? '',
+        );
         if (fingerprint != null && parsedTime != null) {
           final byVisitor = <String, List<(double, Json)>>{};
           for (final previous in _cameraAlerts) {
@@ -3377,9 +3385,12 @@ class TicketStore {
         }
         final thresholdOffset =
             (_settings['reidThresholdOffset'] as num?)?.toDouble() ?? 0;
-        final sameThreshold = (0.92 + thresholdOffset).clamp(0.80, 0.98).toDouble();
-        final uncertainThreshold =
-            (sameThreshold - 0.10).clamp(0.70, 0.95).toDouble();
+        final sameThreshold = (0.92 + thresholdOffset)
+            .clamp(0.80, 0.98)
+            .toDouble();
+        final uncertainThreshold = (sameThreshold - 0.10)
+            .clamp(0.70, 0.95)
+            .toDouble();
         row['reidStatus'] = fingerprint == null
             ? 'no_image'
             : bestSimilarity >= sameThreshold
@@ -3417,17 +3428,27 @@ class TicketStore {
     final eventId = input['eventId']?.toString() ?? '';
     final decision = input['decision']?.toString() ?? '';
     if (eventId.isEmpty || !['same', 'different'].contains(decision)) {
-      throw const ApiError(422, 'invalid_reid_correction', 'Koreksi tidak valid.');
+      throw const ApiError(
+        422,
+        'invalid_reid_correction',
+        'Koreksi tidak valid.',
+      );
     }
     final rows = [..._cameraAlerts];
     final index = rows.indexWhere((row) => row['id'] == eventId);
-    if (index < 0) throw const ApiError(404, 'camera_event_not_found', 'Event tidak ditemukan.');
+    if (index < 0)
+      throw const ApiError(
+        404,
+        'camera_event_not_found',
+        'Event tidak ditemukan.',
+      );
     final row = {...rows[index]};
     var offset = (_settings['reidThresholdOffset'] as num?)?.toDouble() ?? 0;
     if (decision == 'same') {
       row['reidStatus'] = 'likely_same';
       row['reidCorrected'] = 'same';
-      if (row['matchedVisitorKey'] != null) row['visitorKey'] = row['matchedVisitorKey'];
+      if (row['matchedVisitorKey'] != null)
+        row['visitorKey'] = row['matchedVisitorKey'];
       offset = (offset - 0.01).clamp(-0.08, 0.08).toDouble();
     } else {
       row['reidStatus'] = 'new';
@@ -3436,28 +3457,59 @@ class TicketStore {
       offset = (offset + 0.01).clamp(-0.08, 0.08).toDouble();
     }
     rows[index] = row;
-    _commit(_tickets,
-        cameraAlerts: rows,
-        settings: {..._settings, 'reidThresholdOffset': offset});
-    return {'ok': true, 'decision': decision, 'thresholdOffset': offset, 'actor': actor};
+    _commit(
+      _tickets,
+      cameraAlerts: rows,
+      settings: {..._settings, 'reidThresholdOffset': offset},
+    );
+    return {
+      'ok': true,
+      'decision': decision,
+      'thresholdOffset': offset,
+      'actor': actor,
+    };
   }
 
   Json recordDahuaAlarm(Json input) {
-    final source = (input['device_name'] ?? input['deviceName'] ?? input['source'] ?? 'Dahua')
-        .toString().trim();
-    final rawTime = (input['dateTime'] ?? input['time'] ?? input['occurredAt'] ?? '').toString();
-    final parsed = rawTime.isEmpty ? DateTime.now().toUtc() : _parseVigiTime(rawTime);
+    final source =
+        (input['device_name'] ??
+                input['deviceName'] ??
+                input['source'] ??
+                'Dahua')
+            .toString()
+            .trim();
+    final rawTime =
+        (input['dateTime'] ?? input['time'] ?? input['occurredAt'] ?? '')
+            .toString();
+    final parsed = rawTime.isEmpty
+        ? DateTime.now().toUtc()
+        : _parseVigiTime(rawTime);
     if (parsed == null) {
-      throw const ApiError(422, 'invalid_dahua_alarm', 'Waktu alarm Dahua tidak valid.');
+      throw const ApiError(
+        422,
+        'invalid_dahua_alarm',
+        'Waktu alarm Dahua tidak valid.',
+      );
     }
-    var eventType = (input['event_type'] ?? input['eventType'] ?? input['code'] ?? 'Tripwire Vehicle')
-        .toString();
+    var eventType =
+        (input['event_type'] ??
+                input['eventType'] ??
+                input['code'] ??
+                'Tripwire Vehicle')
+            .toString();
     if (eventType.toLowerCase().contains('tripwire') ||
         eventType.toLowerCase().contains('vehicle')) {
       eventType = 'Line Crossing Vehicle';
     }
-    final direction = (input['direction'] ?? input['Direction'] ?? '').toString();
-    final track = _findCameraValue(input, ['track_id','trackid','object_id','obj_id','target_id']);
+    final direction = (input['direction'] ?? input['Direction'] ?? '')
+        .toString();
+    final track = _findCameraValue(input, [
+      'track_id',
+      'trackid',
+      'object_id',
+      'obj_id',
+      'target_id',
+    ]);
     final event = <String, dynamic>{
       'event_type': eventType,
       'dateTime': parsed.toIso8601String(),
@@ -3514,9 +3566,18 @@ class TicketStore {
     String? metricFor(Json row) {
       if (isLineCrossing(row)) {
         final configuredRole = configFor(row)?['role'];
-        return configuredRole == 'people' || configuredRole == 'vehicles'
-            ? configuredRole as String
-            : null;
+        if (configuredRole == 'people' || configuredRole == 'vehicles') {
+          return configuredRole as String;
+        }
+        final eventType =
+            row['eventType']?.toString().trim().toUpperCase() ?? '';
+        if (eventType.contains('PEOPLE') || eventType.contains('HUMAN')) {
+          return 'people';
+        }
+        if (eventType.contains('VEHICLE') || eventType.contains('CAR')) {
+          return 'vehicles';
+        }
+        return null;
       }
       final metric = switch (row['category']) {
         'Orang' => 'people',
@@ -3533,6 +3594,7 @@ class TicketStore {
       final raw = row['direction']?.toString().trim().toLowerCase();
       if (raw == 'out' || raw == 'keluar' || raw == 'exit') return 'out';
       if (raw == 'in' || raw == 'masuk' || raw == 'entry') return 'in';
+      if ((raw == null || raw.isEmpty) && isLineCrossing(row)) return 'in';
       return null;
     }
 
@@ -3679,7 +3741,8 @@ class TicketStore {
     final uniquePeopleEstimate =
         peopleEntryEvents
             .map(
-              (row) => row['visitorKey']?.toString() ?? row['id']?.toString() ?? '',
+              (row) =>
+                  row['visitorKey']?.toString() ?? row['id']?.toString() ?? '',
             )
             .where((key) => key.isNotEmpty)
             .toSet()
@@ -3695,13 +3758,20 @@ class TicketStore {
         .where((row) => row['reidStatus'] == 'uncertain')
         .length;
     final reidCheckedPeople = peopleEntryEvents
-        .where((row) => row['reidStatus'] != null && row['reidStatus'] != 'no_image' && row['reidStatus'] != 'queued')
+        .where(
+          (row) =>
+              row['reidStatus'] != null &&
+              row['reidStatus'] != 'no_image' &&
+              row['reidStatus'] != 'queued',
+        )
         .length;
     final peopleInsideEstimate = max(0, peopleDetections - peopleOut);
     final insideWarning = peopleOut > peopleDetections
         ? 'Keluar lebih banyak dari masuk; periksa arah garis atau event yang terlewat.'
         : null;
-    final groupEvents = peopleEntryEvents.where((row) => row['isGroup'] == true).length;
+    final groupEvents = peopleEntryEvents
+        .where((row) => row['isGroup'] == true)
+        .length;
     final groupPeople = peopleEntryEvents
         .where((row) => row['isGroup'] == true)
         .fold<int>(0, (sum, row) => sum + countFor(row));
@@ -3855,7 +3925,8 @@ class TicketStore {
         for (final row in alerts.take(100))
           {
             for (final entry in row.entries)
-              if (entry.key != 'imagePath' && entry.key != 'appearanceFingerprint')
+              if (entry.key != 'imagePath' &&
+                  entry.key != 'appearanceFingerprint')
                 entry.key: entry.value,
             'hasImage': row['imagePath'] is String,
             'cameraName': configFor(row)?['name'] ?? _cameraIdentity(row),
@@ -3868,7 +3939,9 @@ class TicketStore {
         'repeatPeople': repeatPeople,
         'uncertainPeople': uncertainPeople,
         'reidCheckedPeople': reidCheckedPeople,
-        'reidQueuedPeople': peopleEntryEvents.where((row) => row['reidStatus'] == 'queued').length,
+        'reidQueuedPeople': peopleEntryEvents
+            .where((row) => row['reidStatus'] == 'queued')
+            .length,
         'peopleInsideEstimate': peopleInsideEstimate,
         'insideWarning': insideWarning,
         'groupEvents': groupEvents,
@@ -3890,11 +3963,27 @@ class TicketStore {
           .whereType<Json>()
           .toList(),
       'testScenarios': [
-        {'name': '10 orang satu per satu', 'target': 10, 'actual': peopleDetections},
+        {
+          'name': '10 orang satu per satu',
+          'target': 10,
+          'actual': peopleDetections,
+        },
         {'name': '2 orang bersamaan', 'target': 2, 'actual': groupPeople},
-        {'name': 'Orang diam belum melewati garis', 'target': 0, 'actual': peopleInArea},
-        {'name': 'Orang sama keluar-masuk', 'target': 1, 'actual': uniquePeopleEstimate},
-        {'name': 'Batas maksimal bersamaan', 'target': null, 'actual': groupPeople},
+        {
+          'name': 'Orang diam belum melewati garis',
+          'target': 0,
+          'actual': peopleInArea,
+        },
+        {
+          'name': 'Orang sama keluar-masuk',
+          'target': 1,
+          'actual': uniquePeopleEstimate,
+        },
+        {
+          'name': 'Batas maksimal bersamaan',
+          'target': null,
+          'actual': groupPeople,
+        },
       ],
       'comparison': {
         'peopleDifference': peopleDetections - peopleSold,
@@ -3914,26 +4003,53 @@ class TicketStore {
     await _persistence?.close();
   }
 }
-({List<double>? fingerprint, Json quality}) _appearanceProfile(List<int> bytes, {Json? bbox}) {
+
+({List<double>? fingerprint, Json quality}) _appearanceProfile(
+  List<int> bytes, {
+  Json? bbox,
+}) {
   try {
     final decoded = img.decodeImage(Uint8List.fromList(bytes));
-    if (decoded == null || decoded.width < 32 || decoded.height < 32) return (fingerprint: null, quality: {'status':'too_small','width':decoded?.width ?? 0,'height':decoded?.height ?? 0});
+    if (decoded == null || decoded.width < 32 || decoded.height < 32)
+      return (
+        fingerprint: null,
+        quality: {
+          'status': 'too_small',
+          'width': decoded?.width ?? 0,
+          'height': decoded?.height ?? 0,
+        },
+      );
     // Alarm snapshots usually place the detected person near the centre.
     // Use the central body region and ignore the outer background.
     double normCoord(Object? v, double fallback) {
       final n = v is num ? v.toDouble() : double.tryParse(v?.toString() ?? '');
       if (n == null) return fallback;
-      return n > 1 ? (n / 1000).clamp(0, 1).toDouble() : n.clamp(0, 1).toDouble();
+      return n > 1
+          ? (n / 1000).clamp(0, 1).toDouble()
+          : n.clamp(0, 1).toDouble();
     }
+
     final hasBox = bbox != null && bbox.isNotEmpty;
     final bx = normCoord(bbox?['x'] ?? bbox?['left'], 0.32);
     final by = normCoord(bbox?['y'] ?? bbox?['top'], 0.12);
     final bw = normCoord(bbox?['w'] ?? bbox?['width'], 0.36);
     final bh = normCoord(bbox?['h'] ?? bbox?['height'], 0.82);
-    final x0 = (decoded.width * (hasBox ? bx : 0.32)).floor().clamp(0, decoded.width - 1);
-    final x1 = (decoded.width * (hasBox ? bx + bw : 0.68)).ceil().clamp(x0 + 1, decoded.width);
-    final y0 = (decoded.height * (hasBox ? by : 0.12)).floor().clamp(0, decoded.height - 1);
-    final y1 = (decoded.height * (hasBox ? by + bh : 0.94)).ceil().clamp(y0 + 1, decoded.height);
+    final x0 = (decoded.width * (hasBox ? bx : 0.32)).floor().clamp(
+      0,
+      decoded.width - 1,
+    );
+    final x1 = (decoded.width * (hasBox ? bx + bw : 0.68)).ceil().clamp(
+      x0 + 1,
+      decoded.width,
+    );
+    final y0 = (decoded.height * (hasBox ? by : 0.12)).floor().clamp(
+      0,
+      decoded.height - 1,
+    );
+    final y1 = (decoded.height * (hasBox ? by + bh : 0.94)).ceil().clamp(
+      y0 + 1,
+      decoded.height,
+    );
     // Three horizontal body bands, each with a 4x4x4 RGB histogram.
     final vector = List<double>.filled(3 * 64, 0);
     var samples = 0;
@@ -3950,15 +4066,39 @@ class TicketStore {
         samples++;
       }
     }
-    if (samples < 100) return (fingerprint: null, quality: {'status':'too_small','width':decoded.width,'height':decoded.height});
+    if (samples < 100)
+      return (
+        fingerprint: null,
+        quality: {
+          'status': 'too_small',
+          'width': decoded.width,
+          'height': decoded.height,
+        },
+      );
     final norm = sqrt(vector.fold<double>(0, (sum, v) => sum + v * v));
-    if (norm == 0) return (fingerprint: null, quality: {'status':'blank','width':decoded.width,'height':decoded.height});
+    if (norm == 0)
+      return (
+        fingerprint: null,
+        quality: {
+          'status': 'blank',
+          'width': decoded.width,
+          'height': decoded.height,
+        },
+      );
     final avgBrightness = brightness / samples;
     final personWidthRatio = (x1 - x0) / decoded.width;
     return (
-      fingerprint: [for (final v in vector) double.parse((v / norm).toStringAsFixed(6))],
+      fingerprint: [
+        for (final v in vector) double.parse((v / norm).toStringAsFixed(6)),
+      ],
       quality: {
-        'status': avgBrightness < 35 ? 'too_dark' : avgBrightness > 225 ? 'too_bright' : personWidthRatio < 0.08 ? 'person_too_small' : 'ok',
+        'status': avgBrightness < 35
+            ? 'too_dark'
+            : avgBrightness > 225
+            ? 'too_bright'
+            : personWidthRatio < 0.08
+            ? 'person_too_small'
+            : 'ok',
         'brightness': double.parse(avgBrightness.toStringAsFixed(1)),
         'width': decoded.width,
         'height': decoded.height,
@@ -3967,7 +4107,7 @@ class TicketStore {
       },
     );
   } catch (_) {
-    return (fingerprint: null, quality: {'status':'unreadable'});
+    return (fingerprint: null, quality: {'status': 'unreadable'});
   }
 }
 
@@ -3979,5 +4119,3 @@ double _fingerprintSimilarity(Object? a, Object? b) {
   }
   return dot.clamp(0, 1).toDouble();
 }
-
-
